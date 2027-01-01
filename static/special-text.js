@@ -91,9 +91,10 @@ function scriptMetadataFor(control) {
   const name = String(control.name || "");
   const fields = name.startsWith("work.")
     ? ["work.scripts", "scripts"]
-    : name.startsWith("edition.") || name.startsWith("volume.")
-      ? ["edition.edition_scripts", "work.scripts", "edition_scripts", "scripts"]
-      : ["edition.edition_scripts", "work.scripts", "edition_scripts", "scripts"];
+    : ["edition.edition_scripts", "edition_scripts", "work.scripts", "scripts"];
+  if (["translated_title", "translated_subtitle", "translator", "volume_title"].includes(fieldName(control))) {
+    fields.unshift("edition.translated_scripts", "translated_scripts");
+  }
   for (const name of fields) {
     const value = form.elements.namedItem(name)?.value?.trim();
     if (value) return value;
@@ -133,7 +134,7 @@ function updateInputRendering(control) {
 export function initializeSpecialTextRenderer() {
   const refreshForm = (control) => {
     updateInputRendering(control);
-    if (["scripts", "edition_scripts"].includes(fieldName(control))) {
+    if (["scripts", "edition_scripts", "translated_scripts"].includes(fieldName(control))) {
       control.closest("form")?.querySelectorAll("input, textarea")
         .forEach(updateInputRendering);
     }

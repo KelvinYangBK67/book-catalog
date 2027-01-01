@@ -1,17 +1,24 @@
 export function actionMenu(layer, id, items) {
-  return `<details class="action-menu" data-action-menu>
-    <summary aria-label="操作" title="操作">⋯</summary>
+  const label = {work: '作品', edition: '版本', volume: '冊', copy: '副本'}[layer];
+  return `<details class="action-menu" data-action-menu data-menu-layer="${layer}">
+    <summary aria-label="${label}操作" title="${label}操作">⋯</summary>
     <div class="action-menu-popover">
       ${items.map((item) => `<button type="button"
         class="${item.danger ? 'danger-item' : ''}"
-        data-layer-action="${item.action}" data-layer="${layer}" data-layer-id="${id}">${item.label}</button>`).join('')}
+        data-layer-action="${item.action}" data-layer="${item.layer ?? layer}" data-layer-id="${item.id ?? id}">${item.label}</button>`).join('')}
     </div>
   </details>`;
 }
 
 function hasValue(control) {
+  if (control.closest('.relation-search-grid')) return false;
   if (control.disabled || control.type === 'hidden' || control.type === 'radio') return false;
-  if (control.closest('.edition-work-link-row[data-implicit-work="true"]')) return false;
+  const relation = control.closest('.edition-work-link-row');
+  if (relation) {
+    if (!control.matches('[data-relation-type]')) return false;
+    return relation.dataset.fixed !== 'true' || control.value === 'volume';
+  }
+  if (control.matches('[data-work-edition-volume]')) return false;
   if (control.type === 'checkbox') return control.checked;
   if (control.multiple) return Array.from(control.selectedOptions).some((option) => option.value);
   return String(control.value || '').trim() !== '';

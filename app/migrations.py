@@ -132,7 +132,7 @@ def prepare_legacy_schema(connection: sqlite3.Connection) -> None:
     edition_columns = {row["name"] for row in connection.execute("PRAGMA table_info(editions)")}
     text_columns = {
         "title": "", "subtitle": "", "version": "", "identifier": "",
-        "other_title": "", "other_subtitle": "", "edition_scripts": "",
+        "other_title": "", "other_subtitle": "", "edition_scripts": "", "translated_scripts": "",
         "series": "", "responsibility": "",
     }
     for name in text_columns:

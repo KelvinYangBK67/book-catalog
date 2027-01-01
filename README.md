@@ -4,9 +4,9 @@
 
 首頁頂層可切換智能、Work、Edition 三種模式，並可另按文種、標籤、出版社、藏書位置或年份分類；兩種偏好都會保存在瀏覽器中。智能模式通常按 Work 展示，但多個 Work 全部以 contained 關聯聚合在同一物理冊時，改以單一 Edition 條目展示；含 volume 分冊關聯時仍分別保留 Work 入口。分組檢視提供可跳轉索引。
 
-Edition 卡片按 Edition 題名、翻譯題名、Work 題名的順序選擇主題名，副標題也按相同層級回退；Work 詳情頁頂部始終保留 Work 原題。Edition 的翻譯題名、譯者、系列等字段各自獨立顯示，不依賴版本字段。真正的多卷書在 Volume 使用冊號與冊名，因此同一 Edition 的多冊仍歸在同一版本下。同一 Volume 可關聯多份 Copy；某冊只有一份 Copy 時界面可直接顯示藏書位置。
+Edition 卡片按翻譯題名、Edition 題名、Work 題名的順序選擇主題名，副標題也按相同層級回退；Work 詳情頁頂部始終保留 Work 原題。Edition 的翻譯題名、譯者、系列等字段各自獨立顯示，不依賴版本字段。真正的多卷書在 Volume 使用冊號與冊名，因此同一 Edition 的多冊仍歸在同一版本下。同一 Volume 可關聯多份 Copy；某冊只有一份 Copy 時界面可直接顯示藏書位置。
 
-正常新增時可按題名與作者檢出 Work 候選，但只有題名、副標題、作者、文種及明示標籤均與候選相容時才自動復用；否則建立獨立 Work，交由明確 merge 處理。相似項只作候選提示，不會被永久合併。同一 Work 下，Edition 題名、副標題、文種、Edition 責任人、Edition 版本、系列與正規化出版社構成 matching identity。識別號、出版年份及 Volume 差異不拆分 Edition，但冊級差異保存在各自 Volume，不再 union 到 Edition 或壓成年份範圍。新增時可勾選「強制建立獨立 Edition」。資料庫啟動 migration 只做結構轉換，不在啟動時進行 Work／Edition 語義性自動歸併。
+正常新增時可按題名與作者檢出 Work 候選，但只有題名、副標題、作者、文種及明示標籤均與候選相容時才自動復用；否則建立獨立 Work，交由明確 merge 處理。相似項只作候選提示，不會被永久合併。同一 Work 下，Edition 題名、副標題、版本文種、翻譯文種、譯者、Edition 版本、系列與正規化出版社構成 matching identity。識別號、出版年份及 Volume 差異不拆分 Edition，但冊級差異保存在各自 Volume，不再 union 到 Edition 或壓成年份範圍。新增時可勾選「強制建立獨立 Edition」。資料庫啟動 migration 只做結構轉換，不在啟動時進行 Work／Edition 語義性自動歸併。
 
 Work 保存題名、副標題、作者或相關責任人及可多選的文種。Edition 保存整個出版版本的共同書目資料。Volume 保存冊號、冊名、穩定 position，以及冊級 identifier、version、publication year、responsibility 例外；普通單冊書也有一個可在 UI 隱藏的隱式 Volume。Copy 只保存 acquisition date、藏書位置、閱讀記錄等物理副本資料，並以 volume_id 引用 Volume。冊級識別號留空時可繼承 Edition 識別號。
 
@@ -107,13 +107,17 @@ Edition identifier 表示整套或共同識別號，Volume identifier 表示冊�
 
 識別號會保存為帶類型的形式，例如 ISBN 978-...、ISSN 0169-8524。同類識別號若明確標有多種載體，只保留 hbk > pbk > ebook 優先級最高的一項；沒有載體限定的不同 ISBN（例如不同冊各自的 ISBN）則全部保留。
 
-新增藏書仍支持批量建立冊模式：作品與 Edition 建立一次，每組冊號／冊名建立獨立 Volume，並為每個 Volume 建立一份 Copy。
+「分冊資料與批量建立」可按範圍或自訂冊號生成清單，再逐冊填寫冊名、識別號與年份。「更多」可設定該冊的版次、責任人及館藏資料。空白欄位沿用共用資料，每冊建立一份副本。
+
+`POST /api/books/batch` 接受 `work`、`edition` 和 `items`。每個項目包含 `volume` 與 `copy`，一次可提交 1 至 500 冊，整批在同一筆交易內保存。舊的 `volume_numbers`、`volume_titles` 搭配共用 `volume` 和 `copy` 的格式仍可使用。兩種格式混用、缺少冊號、冊名過多或冊號和冊名同時重複時，整批退回修正。
 
 出版社原始名稱始終保留。出版社管理中由使用者填寫正規名稱，再從出版物中已有的名稱多選關聯；未知名稱不會自動被指定為正規名稱。
 
 ## 緊湊 WebUI
 
-日常新增表單只常駐 Work 的題名、副題名、作者或相關責任人、文種、標籤；Edition 的出版社、出版年份、版本、識別號；以及 Copy 的藏書位置、取得日期。Edition 題名、翻譯資料、系列等放在「更多版本信息」，冊號／冊名放在「冊資料」，冊級 identifier／version／year／responsibility 放在「冊級例外」，閱讀記錄放在「其他館藏信息」，多 Work 關聯、force separate 和批量建立放在「進階結構」。折疊區有值時會顯示項目數並在編輯時自動展開。
+新增藏書可直接填寫書目、出版與館藏資料，並使用「保存並繼續新增」連續錄入。勾選「此版本為譯本」可填寫翻譯題名、副題名、譯者和翻譯文種。「更多版本資料」中的版本題名、責任人及文種獨立保存。收起譯本欄位仍會保存內容，清除時只會清除譯本欄位。
+
+翻譯文種使用 `translated_scripts`，CSV 欄名為 `edition_translated_scripts`。留空時依次沿用版本文種與作品文種。舊資料升級時會保留原有的 `edition_scripts`，新增的翻譯文種欄位預設留空。
 
 詳情按 Work → Edition → Volume → Copy 逐層展示：各層只顯示自己的資料；普通單冊的隱式 Volume 會壓縮隱藏，有冊級例外、多冊或同冊多份 Copy 時才展開 Volume。每層操作統一收進「⋯」選單。分類群組、標籤樹與出版社 aliases 均可逐項折疊，並提供全部收起／全部展開和本機偏好保存。
 

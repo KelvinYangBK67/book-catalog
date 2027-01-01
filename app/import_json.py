@@ -145,10 +145,10 @@ def import_json_document(
                 """INSERT INTO editions
                        (title, subtitle, identifier, translator, responsibility,
                         other_title, other_subtitle, translated_title,
-                        translated_subtitle, edition_scripts, version, series,
+                        translated_subtitle, edition_scripts, translated_scripts, version, series,
                         publisher, publisher_id, publication_year,
                         publication_year_end, force_separate)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(edition.get("title") or ""),
                     str(edition.get("subtitle") or ""),
@@ -160,6 +160,7 @@ def import_json_document(
                     str(edition.get("translated_title") or ""),
                     str(edition.get("translated_subtitle") or ""),
                     str(edition.get("edition_scripts") or ""),
+                    str(edition.get("translated_scripts") or ""),
                     str(edition.get("version") or ""),
                     str(edition.get("series") or ""),
                     str(edition.get("publisher") or ""),

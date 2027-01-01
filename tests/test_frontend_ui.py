@@ -31,39 +31,25 @@ class FrontendStructureTests(unittest.TestCase):
         self.assertNotIn("React", HTML + JS)
         self.assertNotIn("Vue", HTML + JS)
 
-    def test_quick_entry_contains_only_daily_fields(self) -> None:
-        first_disclosure = HTML.index('<details class="form-disclosure"')
+    def test_daily_fields_are_visible_in_reading_order(self) -> None:
+        book = HTML.split('id="book-form"', 1)[1].split('</form>', 1)[0]
         for name in (
-            "work.title", "work.subtitle", "work.authors", "work.scripts",
-            "work.tags",
+            "work.title", "work.subtitle", "work.authors", "work.scripts", "work.tags",
+            "edition.publisher", "edition.publication_year", "edition.version",
+            "edition.identifier", "copy.location", "copy.acquisition_date",
         ):
-            self.assertLess(HTML.index(f'name="{name}"'), first_disclosure)
-        for name in (
-            "edition.publication_year", "edition.version",
-            "edition.identifier", "edition.title", "edition.subtitle",
-            "edition.series", "edition.publisher", "edition.edition_scripts",
-            "edition.responsibility", "edition.other_title",
-            "copy.location", "copy.acquisition_date", "copy.reading_record",
-        ):
-            self.assertGreater(HTML.index(f'name="{name}"'), first_disclosure)
-        self.assertIn('class="span-7">題名', HTML)
-        self.assertIn('class="span-5">副題名', HTML)
-        self.assertEqual(HTML.count('class="span-7">作者或主要責任人'), 2)
-        self.assertEqual(HTML.count('class="span-5">文種'), 2)
-        self.assertIn('class="span-12">出版社<input name="edition.publisher"', HTML)
+            before, book = book.split(f'name="{name}"', 1)
+            self.assertEqual(before.count("<details"), before.count("</details>"))
+        for label in ('class="span-7">題名', 'class="span-5">副題名',
+                      'class="span-7">作者或主要責任人', 'class="span-5">文種'):
+            self.assertEqual(HTML.count(label), 2)
+        self.assertIn('name="work.title" autofocus required', HTML)
+        self.assertIn('id="continue-button"', HTML)
 
     def test_low_frequency_fields_are_progressively_disclosed(self) -> None:
-        for label in (
-            "更多版本資料", "其他館藏資料", "進階結構",
-        ):
-            self.assertIn(f'data-label="{label}"', HTML)
-        self.assertNotIn('data-label="更多作品資料"', HTML)
-        self.assertIn('data-add-volume-fields>＋ 新增冊', HTML)
-        self.assertIn('data-volume-form-fields hidden', HTML)
-        self.assertIn('data-volume-inherits checked', HTML)
-        self.assertIn('data-volume-override-fields hidden', HTML)
-        self.assertNotIn('data-label="冊資料"', HTML)
-        self.assertNotIn('data-label="冊級例外"', HTML)
+        for label in ("更多版本資料", "閱讀記錄", "進階設定", "冊級例外"):
+            self.assertGreaterEqual(HTML.count(f'data-label="{label}"'), 2)
+        self.assertLess(HTML.index('data-volumes'), HTML.index('data-label="進階設定"'))
         self.assertIn("updateDisclosureCounts(form)", JS)
         self.assertIn("currentForm.addEventListener('input'", JS)
         self.assertIn("details.classList.toggle('has-values'", (
@@ -71,31 +57,32 @@ class FrontendStructureTests(unittest.TestCase):
         ).read_text(encoding="utf-8"))
 
     def test_volume_overrides_are_real_volume_inputs(self) -> None:
-        self.assertIn('name="volume.version"', HTML)
-        self.assertIn('name="volume.publication_year"', HTML)
-        self.assertIn('name="volume.responsibility"', HTML)
-        self.assertIn("? '' : get('volume.version')", JS)
-        self.assertIn("? '' : get('volume.responsibility')", JS)
+        for field in ("version", "publication_year", "responsibility", "identifier"):
+            self.assertIn(f'name="volume.{field}"', HTML)
+        self.assertIn("readVolume(form, 'volume.'", JS)
+        self.assertIn("readVolume(editForm, '')", JS)
+        self.assertIn("publication_year: get('publication_year') || null", JS)
 
-    def test_translation_fields_are_conditional_and_responsibilities_are_separate(self) -> None:
+    def test_translation_keeps_translation_and_edition_scripts_independent(self) -> None:
         self.assertEqual(HTML.count("data-translation-toggle"), 2)
-        self.assertEqual(HTML.count("data-translation-identity"), 2)
-        self.assertEqual(HTML.count('data-identity-control="title"'), 2)
-        self.assertNotIn("data-translation-fields", HTML)
-        self.assertIn('name="edition.responsibility"', HTML)
-        self.assertIn('name="responsibility"', HTML)
-        self.assertIn("responsibility: get('edition.responsibility')", JS)
-        self.assertIn("syncTranslationIdentity", JS)
-        self.assertIn("translationStoreName", JS)
-        self.assertIn("updateTranslationFields", JS)
+        self.assertEqual(HTML.count("data-translation-fields"), 2)
+        for prefix in ("edition.", ""):
+            for field in ("title", "subtitle", "responsibility", "translated_title",
+                          "translated_subtitle", "translator", "edition_scripts", "translated_scripts"):
+                self.assertIn(f'<input name="{prefix}{field}"', HTML)
+                self.assertIn(f"get('{prefix}{field}')", JS)
+            self.assertEqual(HTML.count(f'name="{prefix}edition_scripts"'), 1)
+        self.assertNotIn("fields.append(language)", JS)
+        self.assertIn("data-clear-translation", HTML)
 
     def test_regression_copy_volume_and_dialog_state_controls(self) -> None:
-        self.assertIn('data-remove-volume-fields', HTML)
-        self.assertIn("clearUnsavedVolumeFields", JS)
+        self.assertIn("volumeRows.replaceChildren()", JS)
         self.assertIn("bookDialog.scrollTop = 0", JS)
-        self.assertIn("setBookVolumeFieldsVisible(false)", JS)
-        self.assertIn("form.elements.namedItem('copy-mode').value = 'single'", JS)
-        self.assertIn("form.querySelector('[data-volume-inherits]').checked = true", JS)
+        self.assertIn("pendingBatchField()", JS)
+        self.assertIn("batchVolumeData(rows, payload)", JS)
+        self.assertIn("revealControl(first)", JS)
+        self.assertIn("if (parent.matches('details')) parent.open = true", JS)
+        self.assertIn("event.submitter === next", JS)
 
     def test_ui_copy_uses_no_full_width_slash(self) -> None:
         self.assertNotIn("／", HTML + JS)
@@ -138,7 +125,10 @@ class FrontendStructureTests(unittest.TestCase):
 
     def test_hierarchy_uses_volume_groups_and_copy_only_details(self) -> None:
         self.assertIn("return (group.volumes || [])", CATALOG_MODEL)
-        self.assertIn("volume.effective_metadata?.responsibility?.value", JS)
+        self.assertIn("bibliographicText(volume.responsibility, script)", JS)
+        self.assertIn("groupedVolumes(group).length + ' 冊 · ' + groupCopies(group).length", JS)
+        self.assertIn('.layer-summary-toggle[aria-expanded="true"] .disclosure', CSS)
+        self.assertNotIn(".layer-disclosure.is-expanded .disclosure", CSS)
         self.assertIn("activeCopy = await request('/api/copies/'", JS)
         copy_block = JS[JS.index("async function openCopy"):JS.index(
             "function setField", JS.index("async function openCopy")

@@ -1,3 +1,4 @@
+import {batchVolumeData, entryError, generateVolumes, volumeItem} from "./volume-entry.js";
 import {request, requestJson} from "./api.js";
 import {getBooleanPreference, getPreference, setPreference} from "./state.js";
 import {
@@ -157,6 +158,7 @@ function setTagPickerValues(picker, ids = [], names = []) {
   select.innerHTML = tagOptionMarkup(ids);
   picker.querySelector('.tag-name-store').value = names.join('; ');
   input.value = '';
+  picker.querySelector('.tag-picker-suggestions').hidden = true;
   input.setCustomValidity('');
   renderTagPicker(picker);
 }
@@ -171,7 +173,7 @@ function renderTagSuggestions(picker) {
     .slice(0, 12);
   suggestions.innerHTML = candidates.map((tag) => {
     const ancestors = tagAncestors(tag);
-    return '<button type="button" data-pick-tag-id="' + tag.id + '"><strong>' + interfaceText(tag.name) + '</strong>'
+    return '<button class="tag-picker-suggestion" type="button" data-pick-tag-id="' + tag.id + '"><strong>' + interfaceText(tag.name) + '</strong>'
       + (ancestors ? '<small>' + interfaceText(ancestors) + '</small>' : '') + '</button>';
   }).join('') || '<span class="tag-picker-empty">按 Enter 建立新標籤</span>';
   suggestions.hidden = false;
@@ -220,7 +222,10 @@ function renderTagTree(parentId = null) {
 function renderTagControls() {
   document.querySelectorAll('[data-tag-picker]').forEach((picker) => {
     const state = tagPickerValues(picker);
+    const input = picker.querySelector('.tag-picker-input');
+    const pending = input.value;
     setTagPickerValues(picker, state.ids, state.names);
+    input.value = pending;
   });
   document.querySelector('#tag-parent').innerHTML = tagParentOptions();
   document.querySelector('#tag-tree').innerHTML = tags.length
@@ -263,40 +268,74 @@ function clearFormError(formElement) {
   });
 }
 
-function validationControl(formElement, location) {
-  const parts = (location || []).filter((part) => part !== 'body').map(String);
-  const candidates = [parts.join('.'), parts.at(-1)].filter(Boolean);
-  for (const name of candidates) {
-    const repeated = repeatableContainer(formElement, name);
-    if (repeated) return repeated;
+function validationControl(formElement, location, index = 0) {
+  const parts = (location || []).filter(part => part !== 'body').map(String);
+  if (parts[0] === 'items') {
+    index = Number(parts[1]);
+    parts.splice(0, 2);
+    if (!parts.length) parts.push('volume.volume_number');
+  }
+  if (formElement === form) {
+    const row = volumeRows.children[index];
+    const input = row?.querySelector('[data-row-field="' + CSS.escape(parts.join('.')) + '"]');
+    if (input?.value.trim()) return input;
+  }
+  for (const name of [parts.join('.'), parts.at(-1)].filter(Boolean)) {
     const control = formElement.elements.namedItem(name);
-    if (control instanceof HTMLElement) return control;
+    if (control instanceof RadioNodeList) return control[index];
+    if (control instanceof HTMLElement) {
+      if (control.hidden || control.type === 'hidden') return control.closest('[data-tag-picker]')?.querySelector('input');
+      return control;
+    }
   }
   return null;
 }
 
+function revealControl(control) {
+  const extra = control.closest('[data-row-extra]');
+  if (extra?.hidden) toggleRowExtra(extra.parentElement);
+  for (let parent = control.parentElement; parent; parent = parent.parentElement) {
+    if (parent.matches('details')) parent.open = true;
+  }
+  control.focus({preventScroll: true});
+  control.scrollIntoView({block: 'center', behavior: 'instant'});
+}
+
 function showFormError(formElement, error) {
+  clearFormError(formElement);
   const region = formMessageRegion(formElement);
   region.textContent = error.message || '保存失敗，請檢查表單內容。';
   region.hidden = false;
-  for (const item of error.validationErrors || []) {
-    const control = validationControl(formElement, item.loc);
+  const errors = error.validationErrors?.length ? error.validationErrors : [
+    {loc: [error.field], msg: error.message, control: error.control}
+  ];
+  let first;
+  for (const item of errors) {
+    const control = item.control || validationControl(formElement, item.loc, error.index);
     if (!control) continue;
+    if (control.closest('[data-translation-fields][hidden]')) {
+      formElement.querySelector('[data-translation-toggle]').checked = true;
+      updateTranslationFields(formElement);
+    }
+    first ||= control;
     control.setAttribute('aria-invalid', 'true');
-    const host = control.closest('label') || control.parentElement;
+    const host = control.closest('label, .repeatable-field') || control.parentElement;
     if (!host || host.querySelector(':scope > .field-error')) continue;
     const fieldError = document.createElement('small');
     fieldError.className = 'field-error';
     fieldError.textContent = item.msg;
     host.append(fieldError);
   }
+  if (first) revealControl(first);
+  else region.scrollIntoView({block: 'center'});
 }
 
 function installFormErrorHandling() {
   document.querySelectorAll('dialog form').forEach((formElement) => {
     formMessageRegion(formElement);
+    formElement.addEventListener('invalid', event => revealControl(event.target), true);
     formElement.addEventListener('input', () => clearFormError(formElement));
-    formElement.addEventListener('change', () => clearFormError(formElement));
+    formElement.addEventListener('change', () => clearFormError(formElement), true);
   });
 }
 
@@ -310,15 +349,19 @@ function updateIdentifierWarning(formElement, name) {
   const repeated = repeatableContainer(formElement, name);
   const control = repeated || formElement.elements.namedItem(name);
   if (!(control instanceof HTMLElement)) return;
-  const host = control.closest('label') || control.parentElement;
+  const host = control.closest('label, .repeatable-field') || control.parentElement;
   if (!host) return;
+  renderIdentifierWarning(host, identifierFieldValue(formElement, name));
+}
+
+function renderIdentifierWarning(host, value) {
   let warning = host.querySelector(':scope > .identifier-form-warning');
   if (!warning) {
     warning = document.createElement('small');
     warning.className = 'identifier-form-warning';
     host.append(warning);
   }
-  const messages = identifierWarnings(identifierFieldValue(formElement, name));
+  const messages = identifierWarnings(value);
   warning.textContent = messages.length ? '⚠ ' + messages.join(' ') : '';
   warning.hidden = messages.length === 0;
 }
@@ -352,6 +395,11 @@ function setupTagPickers() {
       renderTagSuggestions(picker);
     });
     input.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      if (event.key === 'Tab') {
+        picker.querySelector('.tag-picker-suggestions').hidden = true;
+        return;
+      }
       if (!['Enter', ';', '；'].includes(event.key)) return;
       event.preventDefault();
       if (commitTagPickerInput(picker)) picker.querySelector('.tag-picker-suggestions').hidden = true;
@@ -736,11 +784,11 @@ function renderWorkRow(work) {
 }
 
 function editionStructureLabel(entry) {
-  const volumes = entry.relations.filter((relation) => relation.relation_type === 'volume').length;
+  const volumes = entry.volumes.length;
   const contained = entry.relations.filter((relation) => relation.relation_type === 'contained').length;
-  if (volumes && !contained) return volumes + ' 分冊';
-  if (contained > 1 && !volumes) return '內含 ' + contained + ' 部';
-  if (volumes || contained > 1) return volumes + ' 分冊 · 內含 ' + contained + ' 部';
+  if (contained > 1 && volumes === 1) return '內含 ' + contained + ' 部';
+  if (volumes > 1) return volumes + ' 冊' + (contained > 1 ? ' · 內含 ' + contained + ' 部' : '');
+  if (entry.relations.some(relation => relation.relation_type === 'volume')) return '分冊關聯';
   return '單一作品';
 }
 
@@ -759,42 +807,63 @@ function renderEditionTopRow(entry) {
     </button>`;
 }
 
+function rowButton(label, add, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = add ? 'repeatable-remove inline-add' : 'repeatable-remove';
+  button.textContent = add ? '＋' : '−';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+function appendRowActions(row, container, label, create) {
+  const remove = rowButton('移除' + label, false, () => {
+    const neighbor = row.previousElementSibling || row.nextElementSibling;
+    row.remove();
+    container.dispatchEvent(new Event('input', {bubbles: true}));
+    neighbor?.querySelector('input').focus();
+  });
+  const add = rowButton('新增' + label, true, () => {
+    const input = create();
+    row.after(container.lastElementChild);
+    input.focus();
+  });
+  row.append(remove, add);
+}
+
 function createRepeatableRow(container, value = '') {
   const row = document.createElement('span');
   row.className = 'repeatable-row';
   const input = document.createElement('input');
   input.name = container.dataset.repeatableName;
   input.maxLength = Number(container.dataset.maxLength);
+  input.placeholder = container.dataset.placeholder;
+  input.setAttribute('aria-label', container.dataset.label);
   input.value = value;
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'repeatable-remove';
-  remove.textContent = '−';
-  remove.setAttribute('aria-label', '移除此項');
-  remove.addEventListener('click', () => {
-    if (container.children.length > 1) row.remove();
-    else input.value = '';
-  });
-  row.append(input, remove);
-  container.appendChild(row);
+  appendRowActions(row, container, container.dataset.label, () => createRepeatableRow(container));
+  row.prepend(input);
+  container.append(row);
+  return input;
 }
 
-function enhanceRepeatable(root, name, addLabel) {
-  const original = Array.from(root.querySelectorAll('input')).find((input) => input.name === name);
-  if (!original) return;
+function enhanceRepeatable(root, name) {
+  const original = root.elements.namedItem(name);
+  const field = document.createElement('div');
+  field.className = original.parentElement.className + ' repeatable-field';
+  const label = document.createElement('span');
+  label.className = 'field-label';
+  label.textContent = original.parentElement.textContent;
   const container = document.createElement('span');
   container.className = 'repeatable-inputs';
   container.dataset.repeatableName = name;
   container.dataset.maxLength = original.maxLength;
-  original.parentElement.insertBefore(container, original);
-  original.remove();
+  container.dataset.placeholder = original.placeholder;
+  container.dataset.label = label.textContent;
+  field.append(label, container);
+  original.parentElement.replaceWith(field);
   createRepeatableRow(container);
-  const add = document.createElement('button');
-  add.type = 'button';
-  add.className = 'repeatable-add';
-  add.textContent = '＋ ' + addLabel;
-  add.addEventListener('click', () => createRepeatableRow(container));
-  container.after(add);
 }
 
 function repeatableContainer(root, name) {
@@ -826,34 +895,24 @@ function createTitlePair(editor, title = '', subtitle = '') {
   const row = document.createElement('div');
   row.className = 'paired-title-row';
   const titleLabel = document.createElement('label');
-  titleLabel.textContent = '其他標題';
+  titleLabel.textContent = '其他題名';
   const titleInput = document.createElement('input');
   titleInput.name = editor.dataset.titleName;
   titleInput.maxLength = 500;
   titleInput.value = title;
   titleLabel.appendChild(titleInput);
   const subtitleLabel = document.createElement('label');
-  subtitleLabel.textContent = '其他副標題';
+  subtitleLabel.textContent = '其他副題名';
   const subtitleInput = document.createElement('input');
   subtitleInput.name = editor.dataset.subtitleName;
   subtitleInput.maxLength = 500;
   subtitleInput.value = subtitle;
   subtitleLabel.appendChild(subtitleInput);
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'repeatable-remove';
-  remove.textContent = '−';
-  remove.setAttribute('aria-label', '移除此組其他標題');
-  remove.addEventListener('click', () => {
-    const rows = editor.querySelector('.paired-title-rows');
-    if (rows.children.length > 1) row.remove();
-    else {
-      titleInput.value = '';
-      subtitleInput.value = '';
-    }
-  });
-  row.append(titleLabel, subtitleLabel, remove);
-  editor.querySelector('.paired-title-rows').appendChild(row);
+  const rows = editor.querySelector('.paired-title-rows');
+  row.append(titleLabel, subtitleLabel);
+  appendRowActions(row, rows, '其他題名', () => createTitlePair(editor));
+  rows.append(row);
+  return titleInput;
 }
 
 function setTitlePairs(editor, titles = '', subtitles = '') {
@@ -890,12 +949,6 @@ function titlePairsText(titles, subtitles) {
   }).filter(Boolean).join('\n');
 }
 
-document.querySelectorAll('[data-paired-titles]').forEach((editor) => {
-  setTitlePairs(editor);
-  editor.querySelector('[data-add-title-pair]')
-    .addEventListener('click', () => createTitlePair(editor));
-});
-
 function pairedTitleItems(titles, subtitles) {
   const titleParts = splitPairedTerms(titles);
   const subtitleParts = splitPairedTerms(subtitles);
@@ -913,21 +966,6 @@ function editionDisplayData(effectiveMetadata = {}) {
   };
 }
 
-function hasVisibleEditionDetails(edition) {
-  const fields = [
-    'title', 'subtitle', 'identifier', 'translator', 'responsibility',
-    'other_title', 'other_subtitle',
-    'translated_title', 'translated_subtitle',
-    'edition_scripts', 'version', 'series',
-    'publisher', 'publisher_canonical', 'publication_year'
-  ];
-  return fields.some((field) =>
-    edition[field] !== null
-      && edition[field] !== undefined
-      && String(edition[field]).trim() !== ''
-  ) || editionRelations(edition).length > 1;
-}
-
 function effectiveEditionScripts(effectiveMetadata = {}) {
   return effectiveMetadata.scripts?.value || '';
 }
@@ -935,81 +973,52 @@ function effectiveEditionScripts(effectiveMetadata = {}) {
 
 
 function editionHoldingLabel(group) {
-  const relations = editionRelations(group.edition);
-  const volumeCount = relations.filter((relation) => relation.relation_type === 'volume').length;
-  const containedCount = relations.filter((relation) => relation.relation_type === 'contained').length;
-  const copyCount = groupCopies(group).length;
-  if (volumeCount && !containedCount) return volumeCount + ' 分冊 · ' + copyCount + ' 實物副本';
-  if (containedCount > 1 && !volumeCount) return copyCount + ' 冊 · 內含 ' + containedCount + ' 部';
-  if (volumeCount || containedCount > 1) {
-    return copyCount + ' 冊'
-      + (volumeCount ? ' · ' + volumeCount + ' 分冊作品' : '')
-      + (containedCount ? ' · 內含 ' + containedCount + ' 部' : '');
-  }
-  return copyCount + ' 冊';
+  return groupedVolumes(group).length + ' 冊 · ' + groupCopies(group).length + ' 份副本';
 }
 
 function editionSummaryData(group, options = {}) {
   const edition = group.edition;
   const display = options.display || editionDisplayData(group.effective_metadata);
-  const publisher = publisherDisplay(edition);
-  const publication = [publisher, edition.publication_year || ''].filter(Boolean).join(' · ');
-  const scripts = splitTerms(effectiveEditionScripts(group.effective_metadata)).join(' \u00b7 ');
-  const versions = splitTerms(edition.version);
-  const identifiers = splitTerms(edition.identifier);
-  const responsibilities = [...new Set([
-    ...splitTerms(edition.translator), ...splitTerms(edition.responsibility)
-  ])];
+  const scripts = effectiveEditionScripts(group.effective_metadata);
   const usedFields = new Set();
-  if (display.title) {
-    if (edition.translated_title && display.title === edition.translated_title) {
-      usedFields.add('translated_title');
-    } else if (edition.title && display.title === edition.title) {
-      usedFields.add('title');
+  for (const field of ['title', 'subtitle']) {
+    for (const key of [field, 'translated_' + field]) {
+      if (edition[key] === display[field] || edition[key] === activeWork.work[field]) usedFields.add(key);
     }
   }
-  if (display.subtitle) {
-    if (edition.translated_subtitle && display.subtitle === edition.translated_subtitle) {
-      usedFields.add('translated_subtitle');
-    } else if (edition.subtitle && display.subtitle === edition.subtitle) {
-      usedFields.add('subtitle');
-    }
-  }
-  if (edition.edition_scripts && scripts) usedFields.add('edition_scripts');
-  if (edition.translator) usedFields.add('translator');
-  if (edition.responsibility) usedFields.add('responsibility');
-  if (versions.length) usedFields.add('version');
-  if (publisher) {
-    usedFields.add('publisher');
-    usedFields.add('publisher_canonical');
-  }
-  if (edition.publication_year) usedFields.add('publication_year');
-  if (identifiers.length) usedFields.add('identifier');
+  const parent = options.display || activeWork.work;
   return {
-    display, publication, scripts, versions, identifiers, responsibilities, usedFields
+    title: display.title !== parent.title ? display.title : '',
+    subtitle: display.subtitle !== parent.subtitle ? display.subtitle : '',
+    language: !options.display && scripts !== parent.scripts ? splitTerms(scripts).join(' · ') : '',
+    scripts, usedFields
   };
 }
 
 function editionHeader(group, options = {}) {
-  const summary = editionSummaryData(group, options);
-  const {display, publication, scripts, versions, identifiers, responsibilities} = summary;
-  const bibliography = [
-    ...versions.map(escapeHtml), publication,
-    ...identifiers.map((value) => renderIdentifiers(value, ''))
-  ].filter(Boolean);
-  const title = display.title
-    ? bibliographicTitle(display.title, scripts)
-    : interfaceText('未題名版本');
-  return '<span class="edition-summary">'
-    + '<span class="edition-summary-main"><span class="edition-title-line"><strong>' + title + '</strong>'
-    + (scripts ? '<span class="edition-script">[' + escapeHtml(scripts) + ']</span>' : '') + '</span>'
-    + (display.subtitle ? '<small class="edition-subtitle">' + bibliographicText(display.subtitle, scripts) + '</small>' : '')
-    + (responsibilities.length ? '<small class="edition-responsibility">' + responsibilities.map((value) => bibliographicText(value, scripts)).join(' · ') + '</small>' : '')
-    + (bibliography.length ? '<small class="edition-bibliography">' + bibliography.join(' · ') + '</small>' : '')
-    + '</span>'
-    + '<span class="edition-count">' + editionHoldingLabel(group) + '</span>'
-    + (options.disclosure ? '<span class="disclosure">⌄</span>' : '<span class="edition-summary-spacer"></span>')
-    + '</span>';
+  const edition = group.edition;
+  const {title, subtitle, language, scripts} = editionSummaryData(group, options);
+  const publication = [publisherDisplay(edition), edition.publication_year ?? '']
+    .filter(value => value !== '').join(' · ');
+  const credits = [
+    edition.translator ? '譯者 ' + bibliographicText(edition.translator, scripts) : '',
+    edition.responsibility ? bibliographicText(edition.responsibility, edition.edition_scripts || activeWork.work.scripts) : ''
+  ].filter(Boolean).join(' · ');
+  const identity = [
+    title ? '<strong>' + bibliographicTitle(title, scripts) + '</strong>' : '',
+    language ? '<span class="edition-script">[' + escapeHtml(language) + ']</span>' : '',
+    edition.version ? '<b>' + escapeHtml(edition.version) + '</b>' : ''
+  ].filter(Boolean).join(' ');
+  const main = (identity ? '<span class="edition-title-line">' + identity + '</span>' : '')
+    + (subtitle ? '<span class="edition-subtitle">' + bibliographicText(subtitle, scripts) + '</span>' : '')
+    + (publication ? '<span class="edition-bibliography">' + publication + '</span>' : '')
+    + (credits ? '<span class="edition-responsibility">' + credits + '</span>' : '');
+  return `<span class="edition-summary">
+    <span class="edition-summary-main">${main || (edition.identifier ? '' : '版本 ' + (options.index + 1))}</span>
+    <span class="edition-identifiers">${renderIdentifiers(edition.identifier)}</span>
+    <span class="edition-count">${editionHoldingLabel(group)}</span>
+    ${options.disclosure ? '<span class="disclosure">⌄</span>' : ''}
+  </span>`;
 }
 
 function publisherDisplay(edition) {
@@ -1048,18 +1057,23 @@ function editionMenu(group) {
   ]);
 }
 
-function volumeMenu(volume) {
+function copyActions(copy) {
+  return [
+    {action: 'edit-copy', label: '修改館藏資料'},
+    {action: 'delete-copy', label: '刪除副本', danger: true}
+  ].map(item => ({...item, layer: 'copy', id: copy.id}));
+}
+
+function volumeMenu(volume, singleCopy) {
   return actionMenu('volume', volume.id, [
     {action: 'edit-volume', label: '修改冊資料'},
+    ...(singleCopy ? copyActions(singleCopy) : []),
     {action: 'delete-volume', label: '刪除冊', danger: true}
   ]);
 }
 
 function copyMenu(copy) {
-  return actionMenu('copy', copy.id, [
-    {action: 'edit-copy', label: '修改館藏資料'},
-    {action: 'delete-copy', label: '刪除副本', danger: true}
-  ]);
+  return actionMenu('copy', copy.id, copyActions(copy));
 }
 
 function copyRows(copies) {
@@ -1092,59 +1106,49 @@ function isImplicitVolume(volume, volumeCount) {
   return volumeCount === 1
     && !volume.volume_number && !volume.volume_title
     && !volume.identifier && !volume.version
-    && !volume.publication_year && !volume.responsibility;
+    && volume.publication_year == null && !volume.responsibility;
 }
 
 function volumeOverrideSummary(volume) {
-  const metadata = [];
-  if (volume.version) metadata.push(escapeHtml(volume.version));
-  if (volume.publication_year) metadata.push(escapeHtml(volume.publication_year));
-  if (volume.responsibility) {
-    const effective = volume.effective_metadata?.responsibility?.value;
-    metadata.push(bibliographicText(effective || volume.responsibility, volume.effective_metadata?.scripts?.value || ''));
-  }
-  const identifiers = splitTerms(volume.identifier);
-  return {
-    metadata: metadata.join(' · '),
-    identifiers: identifiers.map((value) => renderIdentifiers(value, '')).join('<br>')
-  };
+  const script = volume.effective_metadata?.scripts?.value || '';
+  const metadata = [
+    escapeHtml(volume.version), escapeHtml(volume.publication_year),
+    volume.responsibility ? bibliographicText(volume.responsibility, script) : ''
+  ].filter(Boolean);
+  return metadata.join(' · ');
 }
 
-function renderVolumeContent(group) {
-  const volumes = groupedVolumes(group);
-  if (!volumes.length) {
-    return '<div class="empty compact-empty">此版本尚未建立冊。</div>';
-  }
-  return volumes.map((volume) => {
+function renderVolumeContent(group, volumes) {
+  if (!volumes.length) return '<div class="empty compact-empty">此版本尚未建立冊。</div>';
+  return volumes.map(volume => {
     const copies = volume.copies || [];
-    const overrides = volumeOverrideSummary(volume);
-    const implicit = isImplicitVolume(volume, volumes.length);
-    if (implicit) {
-      return '<div class="implicit-volume">'
-        + (copies.length ? copyRows(copies) : '')
-        + '<div class="layer-add-actions">'
-        + layerAddButton('edition', group.id, 'add-copy-' + volume.id, '新增實物副本')
-        + '</div></div>';
+    if (isImplicitVolume(volume, volumes.length)) {
+      return `<div class="implicit-volume" data-volume-id="${volume.id}">${copyRows(copies)}</div>`;
     }
-    const title = volumeName(
-      volume,
-      volumes.length === 1 ? '單冊' : '未標冊號',
-      volume.effective_metadata?.scripts?.value || effectiveEditionScripts(group.effective_metadata)
-    );
-    return '<section class="volume-card layer-disclosure" data-volume-id="' + volume.id
-      + '" data-layer-disclosure>'
-      + '<div class="layer-summary-row"><button class="layer-summary-toggle" type="button"'
-      + ' data-layer-toggle="volume" aria-expanded="false">'
-      + '<span class="volume-summary"><strong>' + title + '</strong>'
-      + '<span class="volume-meta">' + (copies.length + ' 份副本') + '</span>'
-      + (overrides.metadata ? '<span class="volume-meta">' + overrides.metadata + '</span>' : '')
-      + (overrides.identifiers ? '<span class="volume-identifiers">' + overrides.identifiers + '</span>' : '')
-      + '<span class="disclosure">⌄</span></span></button>' + volumeMenu(volume) + '</div>'
-      + '<div class="volume-content" data-layer-content hidden>'
-      + '<div class="copy-list">' + (copies.length ? copyRows(copies) : '') + '</div>'
-      + '<div class="layer-add-actions">'
-      + layerAddButton('volume', volume.id, 'add-copy', '新增實物副本')
-      + '</div></div></section>';
+    const addCopy = layerAddButton('volume', volume.id, 'add-copy', '新增副本');
+    const name = volumeName(volume, volumes.length === 1 ? '單冊' : '未標冊號',
+      volume.effective_metadata?.scripts?.value || effectiveEditionScripts(group.effective_metadata));
+    const details = volumeOverrideSummary(volume);
+    const expandable = copies.length > 1 || copies[0]?.reading_record || copies[0]?.acquisition_date;
+    const location = copies[0]?.location;
+    const summary = `<span class="volume-summary">
+      <span><strong>${name}</strong>${details ? '<span class="volume-meta">' + details + '</span>' : ''}</span>
+      <span class="volume-identifiers">${renderIdentifiers(volume.identifier)}</span>
+      <span class="volume-location">${copies.length === 1 && location ? interfaceText(location) : copies.length + ' 份副本'}</span>
+      ${expandable ? '<span class="disclosure">⌄</span>' : ''}
+    </span>`;
+    const content = expandable
+      ? `<button class="layer-summary-toggle" type="button" data-layer-toggle="volume" aria-expanded="false">${summary}</button>`
+      : copies.length
+        ? `<button class="layer-summary-toggle" type="button" data-copy-id="${copies[0].id}">${summary}</button>`
+        : summary;
+    return `<section class="volume-card layer-disclosure" data-volume-id="${volume.id}" data-layer-disclosure>
+      <div class="layer-summary-row">
+        ${content}
+        <div class="volume-actions">${addCopy}${volumeMenu(volume, expandable ? null : copies[0])}</div>
+      </div>
+      ${expandable ? '<div class="volume-content" data-layer-content hidden>' + copyRows(copies) + '</div>' : ''}
+    </section>`;
   }).join('');
 }
 
@@ -1157,10 +1161,10 @@ function renderPairedTitleDetail(label, pairs, script = '') {
     ).join('') + '</div></div>';
 }
 
-function renderEditionBody(group) {
+function renderEditionBody(group, options = {}) {
   const edition = group.edition;
   const scripts = effectiveEditionScripts(group.effective_metadata);
-  const usedFields = editionSummaryData(group).usedFields;
+  const usedFields = editionSummaryData(group, options).usedFields;
   const details = [];
   const relations = editionRelations(edition).map((relation) => ({
     ...relation,
@@ -1177,9 +1181,16 @@ function renderEditionBody(group) {
       }).join('') + '</ol></div>');
   }
   if (edition.series) details.push('<div class="edition-detail-item"><small>系列</small><span>' + bibliographicText(edition.series, scripts) + '</span></div>');
-  if (edition.responsibility && !usedFields.has('responsibility')) details.push('<div class="edition-detail-item"><small>版本責任人</small><span>' + bibliographicText(edition.responsibility, scripts) + '</span></div>');
-  if (edition.translator && !usedFields.has('translator')) details.push('<div class="edition-detail-item"><small>譯者或相關責任人</small><span>' + bibliographicText(edition.translator, scripts) + '</span></div>');
-  if (edition.edition_scripts && !usedFields.has('edition_scripts')) details.push('<div class="edition-detail-item"><small>文種</small><span>' + interfaceText(edition.edition_scripts) + '</span></div>');
+  const originalScripts = edition.edition_scripts || activeWork.work.scripts;
+  if (edition.edition_scripts && edition.edition_scripts !== scripts && edition.edition_scripts !== activeWork.work.scripts) {
+    details.push('<div class="edition-detail-item"><small>版本文種</small><span>'
+      + escapeHtml(splitTerms(edition.edition_scripts).join(' · ')) + '</span></div>');
+  }
+  const original = renderPairedTitleDetail('版本題名', pairedTitleItems(
+    usedFields.has('title') ? '' : edition.title,
+    usedFields.has('subtitle') ? '' : edition.subtitle
+  ), originalScripts);
+  if (original) details.push(original);
   const otherTitles = renderPairedTitleDetail('其他題名', pairedTitleItems(edition.other_title, edition.other_subtitle), scripts);
   if (otherTitles) details.push(otherTitles);
   const translated = renderPairedTitleDetail('翻譯題名', pairedTitleItems(
@@ -1187,12 +1198,15 @@ function renderEditionBody(group) {
     usedFields.has('translated_subtitle') ? '' : edition.translated_subtitle
   ), scripts);
   if (translated) details.push(translated);
+  const volumes = groupedVolumes(group);
+  const implicit = volumes.length === 1 && isImplicitVolume(volumes[0], 1) ? volumes[0] : null;
   const metadata = details.length
     ? '<div class="edition-detail-grid">' + details.join('') + '</div>' : '';
   return '<div class="edition-body">' + metadata
-    + '<div class="volume-list">' + renderVolumeContent(group) + '</div>'
+    + '<div class="volume-list">' + renderVolumeContent(group, volumes) + '</div>'
     + '<div class="layer-add-actions">'
     + layerAddButton('edition', group.id, 'add-volume', '新增冊')
+    + (implicit ? layerAddButton('volume', implicit.id, 'add-copy', '新增副本') + volumeMenu(implicit) : '')
     + '</div></div>';
 }
 
@@ -1209,27 +1223,22 @@ function renderWorkDetail(work) {
   const author = work.work.authors
     ? '<p class="work-detail-author">' + bibliographicText(work.work.authors, work.work.scripts) + '</p>' : '';
   const assignedTags = tags.filter((tag) => work.work.tag_ids.includes(tag.id));
-  const summaryParts = [
-    ...assignedTags.map((tag) => interfaceText(tag.name)),
-    work.editions.length + ' 個版本',
-    work.editions.reduce((sum, item) => sum + groupCopies(item).length, 0) + ' 份實物副本'
-  ];
-  const editions = work.editions.map((group) => {
-    return '<section class="edition-card layer-disclosure" data-layer-disclosure>'
+  const summaryParts = assignedTags.map(tag => interfaceText(tag.name));
+  const editions = work.editions.map((group, index) => {
+    return '<section class="edition-card layer-disclosure is-expanded" data-layer-disclosure>'
       + '<div class="layer-summary-row"><button class="layer-summary-toggle" type="button"'
-      + ' data-layer-toggle="edition" aria-expanded="false">'
-      + editionHeader(group, {disclosure: true}) + '</button>' + editionMenu(group) + '</div>'
-      + '<div data-layer-content hidden>' + renderEditionBody(group) + '</div></section>';
+      + ' data-layer-toggle="edition" aria-expanded="true">'
+      + editionHeader(group, {disclosure: true, index}) + '</button>' + editionMenu(group) + '</div>'
+      + '<div data-layer-content>' + renderEditionBody(group) + '</div></section>';
   }).join('');
   document.querySelector('#detail-content').innerHTML =
-    '<section class="work-overview">' + author
-    + '<div class="work-summary-action-row"><p class="work-detail-meta">'
-    + summaryParts.join(' · ') + '</p>' + workMenu(work.id) + '</div></section>'
+    '<section class="work-overview"><div class="work-summary-action-row"><div>' + author
+    + (summaryParts.length ? '<p class="work-detail-meta">' + summaryParts.join(' · ') + '</p>' : '')
+    + '</div>' + layerAddButton('work', work.id, 'add-edition', '新增版本')
+    + workMenu(work.id) + '</div></section>'
     + '<section class="edition-list">'
     + (editions || '<div class="empty">此作品尚無版本。</div>')
-    + '<div class="layer-add-actions">'
-    + layerAddButton('work', work.id, 'add-edition', '新增版本')
-    + '</div></section>';
+    + '</section>';
 }
 
 function renderEditionTopDetail() {
@@ -1249,12 +1258,9 @@ function renderEditionTopDetail() {
     ? bibliographicText(display.subtitle, scripts) : '';
   detailSubtitle.hidden = !display.subtitle;
   document.querySelector('#detail-content').innerHTML =
-    '<section class="edition-top-overview"><p class="eyebrow">版本</p>'
-    + '<div class="work-summary-action-row"><p>' + escapeHtml(editionStructureLabel(entry)) + ' · '
-    + groupCopies(group).length + ' 份實物副本</p>' + editionMenu(group) + '</div></section>'
-    + '<section class="edition-list"><section class="merged-edition">'
-    + '<div class="merged-edition-header">' + editionHeader(group, {display}) + '</div>'
-    + renderEditionBody(group) + '</section></section>';
+    '<section class="edition-list"><section class="merged-edition">'
+    + '<div class="layer-summary-row">' + editionHeader(group, {display, index: 0}) + editionMenu(group) + '</div>'
+    + renderEditionBody(group, {display}) + '</section></section>';
 }
 
 function renderCurrentDetail() {
@@ -1275,6 +1281,7 @@ async function openWork(workId) {
     }
     renderWorkDetail(activeWork);
     detailDialog.showModal();
+    detailDialog.scrollTop = 0;
   } catch (error) {
     flash(error.message, 'error');
   }
@@ -1292,6 +1299,7 @@ async function openEditionTop(editionId) {
     activeWork = await request(`/api/works/${workId}`);
     renderEditionTopDetail();
     detailDialog.showModal();
+    detailDialog.scrollTop = 0;
   } catch (error) {
     flash(error.message, 'error');
   }
@@ -1333,7 +1341,7 @@ async function openCopy(copyId) {
     document.querySelector('#copy-detail-content').innerHTML =
       '<section class="copy-detail-card">' + copyMenu(activeCopy)
       + '<p class="breadcrumb">' + bibliographicText(activeWork?.work?.title || '', activeWork?.work?.scripts || '')
-      + (editionTitle ? ' › ' + bibliographicText(editionTitle, effectiveEditionScripts(group?.effective_metadata || {})) : '')
+      + (editionTitle && editionTitle !== activeWork?.work?.title ? ' › ' + bibliographicText(editionTitle, effectiveEditionScripts(group?.effective_metadata || {})) : '')
       + (volumeTitle ? ' › ' + volumeTitle : '') + '</p>'
       + (detailRows ? '<dl class="copy-detail-list">' + detailRows + '</dl>' : '')
       + '</section>';
@@ -1352,129 +1360,174 @@ function selectedValues(control) {
   return Array.from(control?.selectedOptions ?? []).map((option) => Number(option.value));
 }
 
-function batchVolumeData() {
-  const customNumbers = splitTerms(form.elements.namedItem('batch.volume_numbers').value);
-  if (customNumbers.length) {
-    const rawTitles = form.elements.namedItem('batch.volume_titles').value
-      .replace(/[；、，]/g, ';').split(';').map((value) => value.trim());
-    return {
-      volume_numbers: customNumbers,
-      volume_titles: customNumbers.map((_, index) => rawTitles[index] || '')
-    };
-  }
-  const start = Number(form.elements.namedItem('batch.start').value);
-  const end = Number(form.elements.namedItem('batch.end').value);
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
-    throw new Error('批量新增請填寫有效的起始與結束冊號，或提供自訂冊號。');
-  }
-  if (end - start + 1 > 500) throw new Error('一次最多批量新增 500 冊。');
-  return {
-    volume_numbers: Array.from({length: end - start + 1}, (_, index) => String(start + index)),
-    volume_titles: []
-  };
+function updateTranslationFields(current) {
+  const toggle = current.querySelector('[data-translation-toggle]');
+  const fields = current.querySelector('[data-translation-fields]');
+  const draft = current.querySelector('[data-translation-draft]');
+  draft.hidden = toggle.checked || !Array.from(fields.querySelectorAll('input')).some(input => input.value.trim());
+  fields.hidden = !toggle.checked;
+  updateDisclosureCounts(current);
 }
 
-function updateCopyMode() {
-  const batch = form.elements.namedItem('copy-mode').value === 'batch';
-  form.querySelectorAll('[data-single-volume]').forEach((field) => {
-    field.hidden = batch;
+const volumeRows = form.querySelector('[data-volume-rows]');
+const generator = form.querySelector('[data-batch-fields]');
+const batchField = name => form.elements.namedItem('batch.' + name);
+
+function readVolumeRows() {
+  return Array.from(volumeRows.children, row => {
+    const item = {
+      number: row.querySelector('[name="volume.volume_number"]').value.trim(),
+      title: row.querySelector('[name="volume.volume_title"]').value.trim(),
+      volume: {}, copy: {}
+    };
+    for (const input of row.querySelectorAll('[data-row-field]')) {
+      const [layer, key] = input.dataset.rowField.split('.');
+      const value = input.value.trim();
+      if (value) item[layer][key] = value;
+    }
+    return item;
   });
-  form.querySelector('[data-batch-fields]').hidden = !batch;
+}
+
+function toggleRowExtra(row) {
+  const extra = row.querySelector('[data-row-extra]');
+  extra.hidden = !extra.hidden;
+  const toggle = row.querySelector('[data-toggle-row]');
+  toggle.setAttribute('aria-expanded', String(!extra.hidden));
+  toggle.textContent = extra.hidden ? '更多' : '收起';
+}
+
+function syncRowLayout() {
+  const expanded = volumeRows.childElementCount > 1 ||
+    Array.from(volumeRows.querySelectorAll('[data-row-field]')).some(input => input.value.trim());
+  volumeRows.classList.toggle('individual', expanded);
+  form.querySelector('[data-shared]').hidden = !expanded;
+  const label = form.querySelector('[data-overrides] [data-disclosure-label]');
+  label.dataset.label = expanded ? '共用冊級例外' : '冊級例外';
   updateDisclosureCounts(form);
 }
 
-const TRANSLATION_IDENTITY_FIELDS = {
-  title: {standard: 'title', translated: 'translated_title'},
-  subtitle: {standard: 'subtitle', translated: 'translated_subtitle'},
-  responsibility: {standard: 'responsibility', translated: 'translator'}
-};
-
-function translationStoreName(identity, mode, field) {
-  const prefix = identity.dataset.translationPrefix || '';
-  return prefix + TRANSLATION_IDENTITY_FIELDS[field][mode];
+function updateVolumeControls() {
+  const range = batchField('start').value.trim() || batchField('end').value.trim();
+  const custom = batchField('volume_numbers').value.trim();
+  batchField('volume_numbers').disabled = Boolean(range && !custom);
+  batchField('start').disabled = batchField('end').disabled = Boolean(custom && !range);
+  const count = volumeRows.childElementCount;
+  const hasData = count > 1 || Array.from(form.querySelectorAll(
+    '[data-volume-rows] input, [data-volume-rows] textarea, [data-overrides] input'
+  ))
+    .some(input => input.value.trim());
+  const caption = hasData ? '分冊資料 · ' + count + ' 冊' : '分冊資料與批量建立';
+  form.querySelector('[data-volume-caption]').textContent = caption + (pendingBatchField() ? ' · 待生成' : '');
 }
 
-function syncTranslationIdentity(container) {
-  const identity = container.querySelector('[data-translation-identity]');
-  if (!identity?.dataset.translationMode) return;
-  const formElement = identity.closest('form');
-  for (const field of Object.keys(TRANSLATION_IDENTITY_FIELDS)) {
-    const control = identity.querySelector('[data-identity-control="' + field + '"]');
-    const store = formElement.elements.namedItem(
-      translationStoreName(identity, identity.dataset.translationMode, field)
-    );
-    if (control && store) store.value = control.value;
+function appendVolume({number = '', title = ''} = {}) {
+  const row = document.createElement('div');
+  row.className = 'volume-entry';
+  row.innerHTML = `
+    <label><span>冊號</span><input aria-label="冊號" name="volume.volume_number" maxlength="100"></label>
+    <label><span>冊名</span><input aria-label="冊名" name="volume.volume_title" maxlength="500"></label>
+    <label class="individual-only"><span>識別號</span><input aria-label="冊級識別號" data-row-field="volume.identifier" maxlength="1000"></label>
+    <label class="individual-only"><span>出版年份</span><input aria-label="冊級出版年份" data-row-field="volume.publication_year" maxlength="9"></label>
+    <button type="button" class="quiet-button individual-only" data-toggle-row title="冊級例外與館藏資料" aria-expanded="false">更多</button>
+    <button class="repeatable-remove" type="button" aria-label="移除此冊" title="移除此冊">−</button>
+    <div class="form-grid individual-only" data-row-extra hidden>
+      <label class="span-3">版次<input data-row-field="volume.version" maxlength="200"></label>
+      <label class="span-9">冊級責任人<input data-row-field="volume.responsibility" maxlength="1000"></label>
+      <label class="span-7">藏書位置<input data-row-field="copy.location" maxlength="500"></label>
+      <label class="span-5">取得日期<input type="date" data-row-field="copy.acquisition_date"></label>
+      <label class="span-12">閱讀記錄<textarea data-row-field="copy.reading_record" rows="2" maxlength="5000"></textarea></label>
+    </div>`;
+  const toggle = row.querySelector('[data-toggle-row]');
+  toggle.addEventListener('click', () => toggleRowExtra(row));
+  const extra = row.querySelector('[data-row-extra]');
+  extra.addEventListener('input', () => {
+    const filled = Array.from(extra.querySelectorAll('[data-row-field]')).some(input => input.value.trim());
+    toggle.classList.toggle('has-values', filled);
+    toggle.title = filled ? '已填寫逐冊資料' : '冊級例外與館藏資料';
+  });
+  const identifier = row.querySelector('[data-row-field="volume.identifier"]');
+  identifier.addEventListener('input', () => {
+    renderIdentifierWarning(identifier.parentElement, identifier.value);
+  });
+  const inputs = row.querySelectorAll('input');
+  inputs[0].value = number;
+  inputs[1].value = title;
+  row.querySelector('.repeatable-remove').addEventListener('click', () => {
+    row.remove();
+    if (!volumeRows.childElementCount) appendVolume();
+    syncRowLayout();
+    clearFormError(form);
+    updateVolumeControls();
+  });
+  volumeRows.append(row);
+  return inputs[0];
+}
+
+function pendingBatchField() {
+  return Array.from(generator.querySelectorAll('input')).find(input => input.value.trim());
+}
+
+function generateVolumeRows() {
+  clearFormError(form);
+  try {
+    const generated = generateVolumes({
+      start: batchField('start').value.trim(), end: batchField('end').value.trim(),
+      numbers: batchField('volume_numbers').value, titles: batchField('volume_titles').value
+    });
+    const rows = readVolumeRows();
+    const empty = rows.length === 1 && !rows[0].number && !rows[0].title
+      && !Object.keys(rows[0].volume).length && !Object.keys(rows[0].copy).length;
+    if (generated.length + (empty ? 0 : rows.length) > 500) {
+      throw entryError('一次最多建立 500 冊。', pendingBatchField().name);
+    }
+    if (empty) volumeRows.replaceChildren();
+    const first = appendVolume(generated[0]);
+    generated.slice(1).forEach(appendVolume);
+    syncRowLayout();
+    generator.querySelectorAll('input').forEach(input => { input.value = ''; });
+    updateVolumeControls();
+    first.focus();
+  } catch (error) {
+    showFormError(form, error);
   }
 }
 
-function updateTranslationFields(container, options = {}) {
-  const toggle = container.querySelector('[data-translation-toggle]');
-  const identity = container.querySelector('[data-translation-identity]');
-  if (!toggle || !identity) return;
-  if (options.preserve !== false) syncTranslationIdentity(container);
-  const mode = toggle.checked ? 'translated' : 'standard';
-  const labels = toggle.checked ? {
-    title: '翻譯題名',
-    subtitle: '翻譯副題名',
-    scripts: '翻譯文種',
-    responsibility: '譯者或相關責任人'
-  } : {
-    title: '版本題名',
-    subtitle: '版本副題名',
-    scripts: '版本文種',
-    responsibility: '版本責任人'
+form.querySelector('[data-volumes]').addEventListener('input', updateVolumeControls);
+generator.querySelector('button').addEventListener('click', generateVolumeRows);
+generator.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing && event.target.matches('input')) {
+    event.preventDefault();
+    generateVolumeRows();
+  }
+});
+form.querySelector('[data-add-row]').addEventListener('click', () => {
+  if (volumeRows.childElementCount >= 500) {
+    showFormError(form, entryError('一次最多建立 500 冊。', 'volume.volume_number', 499));
+    return;
+  }
+  appendVolume().focus();
+  syncRowLayout();
+  updateVolumeControls();
+});
+
+function readVolume(current, prefix) {
+  const get = name => current.elements.namedItem(prefix + name).value.trim();
+  return {
+    ...(!prefix && {volume_number: get('volume_number'), volume_title: get('volume_title')}),
+    identifier: repeatableValue(current, prefix + 'identifier'),
+    version: repeatableValue(current, prefix + 'version', true),
+    publication_year: get('publication_year') || null,
+    responsibility: get('responsibility')
   };
-  for (const [field, text] of Object.entries(labels)) {
-    const label = identity.querySelector('[data-identity-label="' + field + '"]');
-    if (label) label.textContent = text;
-  }
-  for (const field of Object.keys(TRANSLATION_IDENTITY_FIELDS)) {
-    const control = identity.querySelector('[data-identity-control="' + field + '"]');
-    const store = identity.closest('form').elements.namedItem(
-      translationStoreName(identity, mode, field)
-    );
-    if (control) control.value = store?.value || '';
-  }
-  identity.dataset.translationMode = mode;
 }
 
-function volumeOverridesPresent(volume) {
-  return Boolean(volume && [
-    volume.identifier, volume.version, volume.publication_year, volume.responsibility
-  ].some((value) => value !== null && value !== undefined && String(value).trim()));
+for (const name of ['identifier', 'version']) {
+  enhanceRepeatable(form, 'edition.' + name);
+  enhanceRepeatable(form, 'volume.' + name);
+  enhanceRepeatable(document.querySelector('#edition-edit-form'), name);
+  enhanceRepeatable(document.querySelector('#volume-edit-form'), name);
 }
-
-function updateVolumeInheritance(container) {
-  const toggle = container.querySelector('[data-volume-inherits]');
-  const fields = container.querySelector('[data-volume-override-fields]');
-  if (!toggle || !fields) return;
-  fields.hidden = toggle.checked;
-}
-
-function setBookVolumeFieldsVisible(visible) {
-  const fields = form.querySelector('[data-volume-form-fields]');
-  const button = form.querySelector('[data-add-volume-fields]');
-  fields.hidden = !visible;
-  button.hidden = visible;
-}
-
-function clearUnsavedVolumeFields() {
-  for (const name of [
-    'volume.volume_number', 'volume.volume_title', 'volume.identifier',
-    'volume.version', 'volume.publication_year', 'volume.responsibility'
-  ]) {
-    const control = form.elements.namedItem(name);
-    if (control) control.value = '';
-  }
-  form.querySelector('[data-volume-inherits]').checked = true;
-  updateVolumeInheritance(form);
-  setBookVolumeFieldsVisible(false);
-}
-
-enhanceRepeatable(form, 'edition.identifier', '添加識別號');
-enhanceRepeatable(form, 'edition.version', '添加版本');
-enhanceRepeatable(document.querySelector('#edition-edit-form'), 'identifier', '添加識別號');
-enhanceRepeatable(document.querySelector('#edition-edit-form'), 'version', '添加版本');
 
 function workOptionMarkup(selectedId) {
   return workOptions.map((work) =>
@@ -1487,6 +1540,7 @@ function updateEditionWorkWarning(editor) {
   const containedCount = [...editor.querySelectorAll('.edition-work-link-row')]
     .filter((row) => row.querySelector('[data-relation-type]').value === 'contained').length;
   editor.querySelector('.edition-work-warning').hidden = containedCount < 2;
+  updateDisclosureCounts(editor.closest('form'));
 }
 
 function volumeOptionsForEdition(editionId, selectedId = null, automatic = false) {
@@ -1586,7 +1640,7 @@ function editionWorkRelations(editor) {
     const relationType = row.querySelector('[data-relation-type]').value;
     const rawVolumeId = row.querySelector('[data-relation-volume]').value;
     if (relationType === 'volume' && editor.dataset.editionId && !rawVolumeId) {
-      throw new Error('分冊關聯必須選擇此版本下的冊。');
+      throw Object.assign(new Error('分冊關聯必須選擇此版本下的冊。'), {control: row.querySelector('[data-relation-volume]')});
     }
     return {
       work_id: Number(row.querySelector('.edition-work-select').value),
@@ -1598,7 +1652,12 @@ function editionWorkRelations(editor) {
     relation.work_id || rows[index].dataset.implicitWork === 'true'
   );
   const ids = relations.map((relation) => relation.work_id);
-  if (new Set(ids).size !== ids.length) throw new Error('同一個作品不能重複關聯。');
+  const duplicate = ids.findIndex((id, i) => ids.indexOf(id) !== i);
+  if (duplicate >= 0) {
+    throw Object.assign(new Error('同一個作品不能重複關聯。'), {
+      control: rows[duplicate].querySelector('.edition-work-select')
+    });
+  }
   return relations;
 }
 
@@ -1615,7 +1674,9 @@ function installWorkSearch(editor) {
     + '</div><div class="relation-search-results" data-work-results hidden></div>';
   editor.querySelector('.edition-work-link-rows').before(search);
   const button = editor.querySelector('[data-add-edition-work]');
-  button.textContent = '搜尋或瀏覽已有作品';
+  button.textContent = '搜尋作品';
+  button.className = 'secondary';
+  search.querySelector('.relation-search-grid').append(button);
 }
 
 function renderWorkRelationCandidates(editor) {
@@ -1651,10 +1712,11 @@ function setupEditionWorkLinks() {
     editor.addEventListener('change', (event) => {
       if (event.target.matches('[data-relation-type]')) {
         updateEditionRelationRow(event.target.closest('.edition-work-link-row'), true);
+        updateEditionWorkWarning(editor);
       }
     });
     editor.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && event.target.closest('[data-work-relation-search]')) {
+      if (!event.isComposing && event.key === 'Enter' && event.target.closest('[data-work-relation-search]')) {
         event.preventDefault();
         renderWorkRelationCandidates(editor);
       }
@@ -1795,7 +1857,7 @@ function workEditionRelations(editor) {
     const relationType = row.querySelector('[data-work-edition-type]').value;
     const rawVolumeId = row.querySelector('[data-work-edition-volume]').value;
     if (relationType === 'volume' && !rawVolumeId) {
-      throw new Error('分冊關聯必須選擇該版本下的冊。');
+      throw Object.assign(new Error('分冊關聯必須選擇該版本下的冊。'), {control: row.querySelector('[data-work-edition-volume]')});
     }
     return {
       edition_id: Number(row.dataset.editionId),
@@ -1813,7 +1875,7 @@ function setupWorkEditionLinks() {
     }
   });
   editor.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target.closest('.relation-search-grid')) {
+    if (!event.isComposing && event.key === 'Enter' && event.target.closest('.relation-search-grid')) {
       event.preventDefault();
       renderEditionRelationCandidates(editor);
     }
@@ -1831,10 +1893,14 @@ function setupWorkEditionLinks() {
         volume_id: null
       });
       renderEditionRelationCandidates(editor);
+      updateDisclosureCounts(editor.closest('form'));
       return;
     }
     const remove = event.target.closest('[data-remove-work-edition]');
-    if (remove) remove.closest('.work-edition-link-row').remove();
+    if (remove) {
+      remove.closest('.work-edition-link-row').remove();
+      updateDisclosureCounts(editor.closest('form'));
+    }
   });
 }
 
@@ -1846,7 +1912,6 @@ function openWorkEditor(work = null) {
     details.open = false;
   });
   editingWorkId = work?.id ?? null;
-  document.querySelector('#work-form-mode').textContent = work ? '修改作品' : '新增作品';
   document.querySelector('#work-form-title').textContent = work ? '修改作品' : '建立作品';
   document.querySelector('#work-save-button').textContent = work ? '保存作品' : '建立作品';
   for (const name of ['title', 'subtitle', 'authors', 'scripts']) {
@@ -1862,7 +1927,10 @@ function openWorkEditor(work = null) {
   editForm.querySelectorAll('[data-disclosure].has-values').forEach((details) => {
     details.open = true;
   });
+  editForm.elements.namedItem('scripts').dispatchEvent(new Event('change', {bubbles: true}));
   workEditDialog.showModal();
+  editForm.elements.namedItem('title').focus();
+  workEditDialog.scrollTop = 0;
 }
 
 
@@ -1871,18 +1939,18 @@ function openForm(
   primaryWorkId = null, existingEditionId = null
 ) {
   clearFormError(form);
+  form.querySelector('[role="status"]').textContent = '';
   form.reset();
-  form.querySelector('[data-translation-identity]').dataset.translationMode = '';
-  form.querySelectorAll('[data-disclosure]').forEach((details) => {
-    details.open = false;
-  });
+  form.querySelectorAll('details').forEach(details => { details.open = false; });
   setTagPickerValues(form.querySelector('[data-tag-picker]'));
-  form.elements.namedItem('copy-mode').value = 'single';
-  document.querySelector('#copy-mode-controls').hidden = Boolean(book);
-  updateCopyMode();
-  setBookVolumeFieldsVisible(false);
-  form.querySelector('[data-remove-volume-fields]').hidden = false;
-  updateVolumeInheritance(form);
+  volumeRows.replaceChildren();
+  appendVolume({number: book?.volume?.volume_number, title: book?.volume?.volume_title});
+  syncRowLayout();
+  generator.hidden = Boolean(book);
+  form.querySelector('[data-add-row]').hidden = Boolean(book);
+  form.querySelector('#continue-button').hidden = Boolean(book || primaryWorkId);
+  setRepeatable(form, 'volume.identifier', book?.volume?.identifier);
+  setRepeatable(form, 'volume.version', book?.volume?.version);
   setRepeatable(form, 'edition.identifier', '');
   setRepeatable(form, 'edition.version', '');
   setTitlePairs(form.querySelector('[data-paired-titles]'));
@@ -1896,11 +1964,9 @@ function openForm(
   document.querySelector('#copy-id').value = book?.id ?? '';
   document.querySelector('#existing-edition-id').value =
     existingEditionId ?? book?.edition_id ?? '';
-  document.querySelector('#form-mode').textContent =
-    book ? '修改館藏' : '新增實物副本';
   document.querySelector('#form-title').textContent =
-    book ? '修改藏書' : '新增藏書';
-  saveButton.textContent = book ? '保存修改' : '保存藏書';
+    book ? '修改藏書' : primaryWorkId ? '新增版本' : '新增藏書';
+  saveButton.textContent = book ? '保存修改' : primaryWorkId ? '保存版本' : '保存藏書';
   const sourceWork = book?.work ?? presetWork;
   const sourceEdition = book?.edition ?? presetEdition;
   if (sourceWork) {
@@ -1928,27 +1994,18 @@ function openForm(
   const translated = Boolean(sourceEdition && [
     sourceEdition.translated_title,
     sourceEdition.translated_subtitle,
+    sourceEdition.translated_scripts,
     sourceEdition.translator
   ].some((value) => String(value || '').trim()));
   form.querySelector('[data-translation-toggle]').checked = translated;
-  updateTranslationFields(form, {preserve: false});
+  updateTranslationFields(form);
   if (book?.volume) {
-    setField('volume.volume_number', book.volume.volume_number);
-    setField('volume.volume_title', book.volume.volume_title);
-    setField('volume.identifier', book.volume.identifier);
-    setField('volume.version', book.volume.version);
-    setField('volume.publication_year', book.volume.publication_year);
-    setField('volume.responsibility', book.volume.responsibility);
-    const explicitVolume = Boolean(
-      book.volume.volume_number || book.volume.volume_title
-      || volumeOverridesPresent(book.volume)
-    );
-    setBookVolumeFieldsVisible(explicitVolume);
-    form.querySelector('[data-remove-volume-fields]').hidden = Boolean(book.volume.id);
-    form.querySelector('[data-volume-inherits]').checked =
-      !volumeOverridesPresent(book.volume);
-    updateVolumeInheritance(form);
+    for (const key of ['publication_year', 'responsibility']) {
+      setField('volume.' + key, book.volume[key]);
+    }
+    form.querySelector('[data-volumes]').open = true;
   }
+  updateVolumeControls();
   if (book?.copy) {
     for (const key of ['acquisition_date', 'location', 'reading_record']) {
       setField(`copy.${key}`, book.copy[key]);
@@ -1960,20 +2017,16 @@ function openForm(
   form.querySelectorAll('[data-disclosure].has-values').forEach((details) => {
     details.open = true;
   });
-  bookDialog.showModal();
-  if (!book && !presetWork && !presetEdition && !primaryWorkId && !existingEditionId) {
-    form.querySelectorAll('[data-disclosure]').forEach((details) => {
-      details.open = false;
-    });
-    bookDialog.scrollTop = 0;
-  }
+  form.elements.namedItem('work.scripts').dispatchEvent(new Event('change', {bubbles: true}));
+  if (!bookDialog.open) bookDialog.showModal();
+  form.elements.namedItem(primaryWorkId ? 'edition.publisher' : 'work.title').focus({preventScroll: true});
+  bookDialog.scrollTop = 0;
 }
 
 function formPayload() {
   if (!commitTagPickerInput(form.querySelector('[data-tag-picker]'))) {
-    throw new Error('請先從候選中選擇同名標籤。');
+    throw entryError('請先從候選中選擇同名標籤。', 'work.tag_ids');
   }
-  syncTranslationIdentity(form);
   const get = (name) => form.elements.namedItem(name).value.trim();
   const year = get('edition.publication_year');
   const otherTitles = titlePairValues(form.querySelector('[data-paired-titles]'));
@@ -1989,16 +2042,14 @@ function formPayload() {
       existing_edition_id: Number(document.querySelector('#existing-edition-id').value) || null,
       work_relations: editionWorkRelations(form.querySelector('[data-edition-work-links]')),
       identifier: repeatableValue(form, 'edition.identifier'),
-      translator: form.querySelector('[data-translation-toggle]').checked
-        ? get('edition.translator') : '',
+      translator: get('edition.translator'),
       responsibility: get('edition.responsibility'),
       other_title: otherTitles.other_title,
       other_subtitle: otherTitles.other_subtitle,
-      translated_title: form.querySelector('[data-translation-toggle]').checked
-        ? get('edition.translated_title') : '',
-      translated_subtitle: form.querySelector('[data-translation-toggle]').checked
-        ? get('edition.translated_subtitle') : '',
+      translated_title: get('edition.translated_title'),
+      translated_subtitle: get('edition.translated_subtitle'),
       edition_scripts: get('edition.edition_scripts'),
+      translated_scripts: get('edition.translated_scripts'),
       version: repeatableValue(form, 'edition.version', true),
       series: get('edition.series'),
       publisher: get('edition.publisher'),
@@ -2007,18 +2058,7 @@ function formPayload() {
       publication_year: year || null,
       force_new_edition: form.elements.namedItem('edition.force_new_edition').checked
     },
-    volume: {
-      volume_number: get('volume.volume_number'),
-      volume_title: get('volume.volume_title'),
-      identifier: form.querySelector('[data-volume-inherits]').checked
-        ? '' : get('volume.identifier'),
-      version: form.querySelector('[data-volume-inherits]').checked
-        ? '' : get('volume.version'),
-      publication_year: form.querySelector('[data-volume-inherits]').checked
-        ? null : (get('volume.publication_year') || null),
-      responsibility: form.querySelector('[data-volume-inherits]').checked
-        ? '' : get('volume.responsibility')
-    },
+    volume: readVolume(form, 'volume.'),
     copy: {
       acquisition_date: get('copy.acquisition_date') || null,
       location: get('copy.location'),
@@ -2061,7 +2101,6 @@ function openEditionEditor(group) {
   const editForm = document.querySelector('#edition-edit-form');
   clearFormError(editForm);
   editForm.reset();
-  editForm.querySelector('[data-translation-identity]').dataset.translationMode = '';
   editForm.querySelectorAll('[data-disclosure]').forEach((details) => {
     details.open = false;
   });
@@ -2086,15 +2125,19 @@ function openEditionEditor(group) {
   editForm.querySelector('[data-translation-toggle]').checked = [
     group.edition.translated_title,
     group.edition.translated_subtitle,
+    group.edition.translated_scripts,
     group.edition.translator
   ].some((value) => String(value || '').trim());
-  updateTranslationFields(editForm, {preserve: false});
+  updateTranslationFields(editForm);
   updateDisclosureCounts(editForm);
   updateIdentifierWarning(editForm, 'identifier');
   editForm.querySelectorAll('[data-disclosure].has-values').forEach((details) => {
     details.open = true;
   });
+  editForm.elements.namedItem('edition_scripts').dispatchEvent(new Event('change', {bubbles: true}));
   editionEditDialog.showModal();
+  editForm.elements.namedItem('publisher').focus();
+  editionEditDialog.scrollTop = 0;
 }
 
 function openVolumeEditor(volume = null, editionId = null) {
@@ -2103,17 +2146,20 @@ function openVolumeEditor(volume = null, editionId = null) {
   editForm.reset();
   activeVolume = volume;
   activeEdition = findEditionGroup(editionId ?? volume?.edition_id);
-  for (const name of [
-    'volume_number', 'volume_title', 'identifier', 'version',
-    'publication_year', 'responsibility'
-  ]) {
+  setRepeatable(editForm, 'identifier', volume?.identifier);
+  setRepeatable(editForm, 'version', volume?.version);
+  for (const name of ['volume_number', 'volume_title', 'publication_year', 'responsibility']) {
     editForm.elements.namedItem(name).value = volume?.[name] ?? '';
   }
-  editForm.querySelector('[data-volume-inherits]').checked =
-    !volumeOverridesPresent(volume);
-  updateVolumeInheritance(editForm);
+  document.querySelector('#volume-edit-title').textContent = volume ? '修改冊資料' : '新增冊';
+  updateDisclosureCounts(editForm);
+  const exceptions = editForm.querySelector('[data-overrides]');
+  exceptions.open = exceptions.classList.contains('has-values');
   updateIdentifierWarning(editForm, 'identifier');
+  editForm.elements.namedItem('volume_title').dispatchEvent(new Event('change', {bubbles: true}));
   volumeEditDialog.showModal();
+  editForm.elements.namedItem('volume_number').focus();
+  volumeEditDialog.scrollTop = 0;
 }
 
 function openCopyEditor(copy = null, volumeId = null) {
@@ -2127,7 +2173,11 @@ function openCopyEditor(copy = null, volumeId = null) {
   for (const name of ['location', 'acquisition_date', 'reading_record']) {
     editForm.elements.namedItem(name).value = copy?.[name] ?? '';
   }
+  updateDisclosureCounts(editForm);
+  editForm.querySelector('details').open = Boolean(copy?.reading_record);
   copyEditDialog.showModal();
+  editForm.elements.namedItem('location').focus();
+  copyEditDialog.scrollTop = 0;
 }
 
 async function deleteEditionGroup(group) {
@@ -2183,9 +2233,6 @@ async function handleLayerAction(button) {
     if (!group) return;
     if (action === 'edit-edition') return openEditionEditor(group);
     if (action === 'add-volume') return openVolumeEditor(null, group.id);
-    if (action.startsWith('add-copy-')) {
-      return openCopyEditor(null, Number(action.slice('add-copy-'.length)));
-    }
     if (action === 'delete-edition') {
       try { await deleteEditionGroup(group); }
       catch (error) { flash(error.message, 'error'); }
@@ -2215,10 +2262,6 @@ async function handleLayerAction(button) {
   }
 }
 
-
-// Progressive-disclosure counts update while typing.
-form.addEventListener('input', () => updateDisclosureCounts(form));
-form.addEventListener('change', () => updateDisclosureCounts(form));
 
 list.addEventListener('click', (event) => {
   const toggle = event.target.closest('[data-group-toggle]');
@@ -2270,6 +2313,13 @@ document.querySelector('[data-publishers-expand]').addEventListener('click', () 
 document.addEventListener('click', (event) => {
   const menu = event.target.closest('[data-action-menu]');
   closeActionMenus(menu);
+  if (!menu || !event.target.closest('summary')) return;
+  const dialog = menu.closest('dialog');
+  const bottom = dialog.querySelector('.dialog-actions').getBoundingClientRect().top;
+  const rect = menu.getBoundingClientRect();
+  const height = menu.querySelectorAll('button').length * 30 + 10;
+  menu.classList.toggle('above', bottom - rect.bottom < height
+    && rect.top - dialog.getBoundingClientRect().top >= height);
 });
 
 searchForm.addEventListener('submit', (event) => {
@@ -2311,26 +2361,16 @@ topModeSelect.addEventListener('change', () => {
   setPreference('top-mode', topModeSelect.value);
   renderWorks(searchInput.value);
 });
-form.elements.namedItem('copy-mode').forEach((radio) =>
-  radio.addEventListener('change', updateCopyMode)
-);
-document.querySelectorAll('[data-translation-toggle]').forEach((toggle) => {
-  toggle.addEventListener('change', () =>
-    updateTranslationFields(toggle.closest('form'))
-  );
-});
-document.querySelectorAll('[data-volume-inherits]').forEach((toggle) => {
-  toggle.addEventListener('change', () =>
-    updateVolumeInheritance(toggle.closest('form'))
-  );
-});
-form.querySelector('[data-add-volume-fields]').addEventListener('click', () => {
-  form.querySelector('[data-remove-volume-fields]').hidden = false;
-  setBookVolumeFieldsVisible(true);
-  form.querySelector('[name="volume.volume_number"]').focus();
-});
-form.querySelector('[data-remove-volume-fields]').addEventListener('click', () => {
-  clearUnsavedVolumeFields();
+document.querySelectorAll('[data-translation-toggle]').forEach(toggle => {
+  toggle.addEventListener('change', () => updateTranslationFields(toggle.form));
+  toggle.form.querySelector('[data-clear-translation]').addEventListener('click', () => {
+    toggle.form.querySelectorAll('[data-translation-fields] input').forEach(input => {
+      input.value = '';
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+    updateTranslationFields(toggle.form);
+    toggle.focus();
+  });
 });
 document.querySelector('.brand').addEventListener('click', (event) => {
   event.preventDefault(); searchInput.value = ''; loadWorks();
@@ -2519,7 +2559,6 @@ document.querySelector('#work-edit-form').addEventListener('submit', async (even
 document.querySelector('#edition-edit-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const editForm = event.currentTarget;
-  syncTranslationIdentity(editForm);
   const get = (name) => editForm.elements.namedItem(name).value.trim();
   const year = get('publication_year');
   const otherTitles = titlePairValues(editForm.querySelector('[data-paired-titles]'));
@@ -2534,15 +2573,13 @@ document.querySelector('#edition-edit-form').addEventListener('submit', async (e
         identifier: repeatableValue(editForm, 'identifier'), publisher: get('publisher'),
         publisher_id: activeEdition.edition.publisher_id, publisher_canonical: activeEdition.edition.publisher_canonical,
         publication_year: year || null,
-        translator: editForm.querySelector('[data-translation-toggle]').checked
-          ? get('translator') : '',
+        translator: get('translator'),
         responsibility: get('responsibility'),
         edition_scripts: get('edition_scripts'),
+        translated_scripts: get('translated_scripts'),
         other_title: otherTitles.other_title, other_subtitle: otherTitles.other_subtitle,
-        translated_title: editForm.querySelector('[data-translation-toggle]').checked
-          ? get('translated_title') : '',
-        translated_subtitle: editForm.querySelector('[data-translation-toggle]').checked
-          ? get('translated_subtitle') : ''
+        translated_title: get('translated_title'),
+        translated_subtitle: get('translated_subtitle')
       })
     });
     clearFormError(editForm);
@@ -2556,20 +2593,7 @@ document.querySelector('#edition-edit-form').addEventListener('submit', async (e
 document.querySelector('#volume-edit-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const editForm = event.currentTarget;
-  const get = (name) => editForm.elements.namedItem(name).value.trim();
-  const payload = {
-    position: activeVolume?.position ?? null,
-    volume_number: get('volume_number'),
-    volume_title: get('volume_title'),
-    identifier: editForm.querySelector('[data-volume-inherits]').checked
-      ? '' : get('identifier'),
-    version: editForm.querySelector('[data-volume-inherits]').checked
-      ? '' : get('version'),
-    publication_year: editForm.querySelector('[data-volume-inherits]').checked
-      ? null : (get('publication_year') || null),
-    responsibility: editForm.querySelector('[data-volume-inherits]').checked
-      ? '' : get('responsibility')
-  };
+  const payload = {...readVolume(editForm, ''), position: activeVolume?.position ?? null};
   try {
     if (activeVolume) {
       await requestJson(`/api/volumes/${activeVolume.id}`, {method: 'PUT'}, payload);
@@ -2618,31 +2642,46 @@ form.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!form.reportValidity()) return;
   const id = document.querySelector('#copy-id').value;
-  const isBatch = !id && form.elements.namedItem('copy-mode').value === 'batch';
-  saveButton.disabled = true;
+  const next = form.querySelector('#continue-button');
+  const again = event.submitter === next;
+  if (saveButton.disabled) return;
+  saveButton.disabled = next.disabled = true;
+  const rows = readVolumeRows();
+  const isBatch = !id && rows.length > 1;
+  let saved;
   try {
+    const pending = pendingBatchField();
+    if (pending) throw entryError('請先生成冊號並核對清單，或清空生成條件。', pending.name);
     const payload = formPayload();
-    let saved;
     if (isBatch) {
-      const batchPayload = {...payload, ...batchVolumeData()};
-      saved = await requestJson('/api/books/batch', {
-        method: 'POST', headers: {'Content-Type': 'application/json'}
-      }, batchPayload);
+      const {work, edition} = payload;
+      saved = await requestJson('/api/books/batch', {method: 'POST'}, {
+        work, edition, ...batchVolumeData(rows, payload)
+      });
     } else {
       saved = await requestJson(id ? '/api/books/' + id : '/api/books', {
-        method: id ? 'PUT' : 'POST', headers: {'Content-Type': 'application/json'}
-      }, payload);
+        method: id ? 'PUT' : 'POST'
+      }, {...payload, ...volumeItem(rows[0], payload)});
     }
-    clearFormError(form);
-    bookDialog.close();
-    await loadTags(); await loadPublishers(); await loadWorks(searchInput.value);
-    if (id) flash('藏書資料已更新。');
-    else if (isBatch) flash('已在同一版本下新增 ' + saved.length + ' 冊。');
-    else flash('實物副本已加入書架。');
   } catch (error) {
     showFormError(form, error);
+    return;
   } finally {
-    saveButton.disabled = false;
+    saveButton.disabled = next.disabled = false;
+  }
+  const message = id ? '藏書資料已更新。' : isBatch
+    ? '已在同一版本下新增 ' + saved.length + ' 冊。' : '實物副本已加入書架。';
+  if (again && bookDialog.open) {
+    openForm();
+    form.querySelector('[role="status"]').textContent = message;
+  } else {
+    bookDialog.close();
+    flash(message);
+  }
+  try {
+    await Promise.all([loadTags(), loadPublishers(), loadWorks(searchInput.value)]);
+  } catch (error) {
+    flash('已保存，清單更新失敗。' + error.message, 'error');
   }
 });
 
@@ -2668,7 +2707,7 @@ function renderImportPreview() {
     return `<div class="import-row">
       <label class="import-keep"><input type="checkbox" data-import-keep="${index}" checked> 保留</label>
       <div><strong>${bibliographicTitle(book.work.title, book.work.scripts)}</strong>
-        <small>${book.work.authors ? bibliographicText(book.work.authors, book.work.scripts) : '—'} · ${shown(book.edition.version)} · 冊 ${book.volume.volume_title ? bibliographicText(book.volume.volume_title, book.edition.edition_scripts || book.work.scripts) : shown(book.volume.volume_number)}</small>
+        <small>${book.work.authors ? bibliographicText(book.work.authors, book.work.scripts) : '—'} · ${shown(book.edition.version)} · 冊 ${book.volume.volume_title ? bibliographicText(book.volume.volume_title, book.edition.translated_scripts || book.edition.edition_scripts || book.work.scripts) : shown(book.volume.volume_number)}</small>
         <small>${matchText}</small></div>
       <label>實物副本處理
         <select data-import-action="${index}" ${matches.length ? '' : 'disabled'}>

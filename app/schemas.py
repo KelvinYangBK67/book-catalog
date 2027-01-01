@@ -246,6 +246,7 @@ class EditionInput(CleanModel):
     other_subtitle: str = Field(default="", max_length=1000)
     translated_title: str = Field(default="", max_length=500)
     translated_subtitle: str = Field(default="", max_length=500)
+    translated_scripts: str = Field(default="", max_length=500)
     edition_scripts: str = Field(default="", max_length=500)
     version: str = Field(default="", max_length=200)
     publisher: str = Field(default="", max_length=500)
@@ -273,7 +274,7 @@ class EditionInput(CleanModel):
         return value
 
     @field_validator(
-        'translator', 'responsibility', 'edition_scripts', 'series', mode='before'
+        'translator', 'responsibility', 'edition_scripts', 'translated_scripts', 'series', mode='before'
     )
     @classmethod
     def normalize_lists(cls, value: object) -> object:
@@ -371,31 +372,67 @@ class BookInput(BaseModel):
 
 
 
+class BatchItem(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    volume: VolumeInput
+    copy_: CopyInput = Field(alias="copy")
+
+    @model_validator(mode="after")
+    def check_new_volume(self) -> "BatchItem":
+        if not self.volume.volume_number:
+            raise ValueError("批量建立時每行均須填寫冊號")
+        if self.volume.id is not None or self.volume.position is not None or self.copy_.volume_id is not None:
+            raise ValueError("批量建立不可指定已有冊或排列位置")
+        return self
+
+
 class BookBatchInput(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     work: WorkInput
     edition: EditionInput
+    items: list[BatchItem] = Field(default_factory=list, min_length=1, max_length=500)
+    # Legacy parallel lists and their common defaults.
     volume: VolumeInput = Field(default_factory=VolumeInput)
-    copy_: CopyInput = Field(alias="copy")
-    volume_numbers: list[str] = Field(min_length=1, max_length=500)
+    copy_: CopyInput | None = Field(default=None, alias="copy")
+    volume_numbers: list[str] = Field(default_factory=list, min_length=1, max_length=500)
     volume_titles: list[str] = Field(default_factory=list, max_length=500)
 
-
-
-    @field_validator("volume_numbers", mode="before")
+    @field_validator("volume_numbers", "volume_titles", mode="before")
     @classmethod
-    def normalize_volume_numbers(cls, value: object) -> object:
-        if isinstance(value, str):
-            value = normalize_semicolon_text(value).split("; ")
-        return [str(item).strip() for item in (value or []) if str(item).strip()]
-
-    @field_validator("volume_titles", mode="before")
-    @classmethod
-    def normalize_volume_titles(cls, value: object) -> object:
+    def normalize_slots(cls, value: object) -> object:
         if isinstance(value, str):
             value = normalize_semicolon_slots(value).split("; ")
-        return [str(item).strip() for item in (value or [])]
+        if isinstance(value, list):
+            return [str(item).strip() if item is not None else "" for item in value]
+        return value
+
+    @model_validator(mode="after")
+    def validate_rows(self) -> "BookBatchInput":
+        if self.items:
+            if self.model_fields_set & {"volume", "copy_", "volume_numbers", "volume_titles"}:
+                raise ValueError("逐冊資料不可混用共用欄位或冊號清單")
+        else:
+            if not self.volume_numbers or self.copy_ is None:
+                raise ValueError("請提供逐冊資料，或冊號清單及館藏資料")
+            if len(self.volume_titles) > len(self.volume_numbers):
+                raise ValueError("冊名數量不可超過冊號數量")
+            defaults = self.volume.model_dump()
+            self.items = [
+                BatchItem(volume={
+                    **defaults, "volume_number": number,
+                    "volume_title": self.volume_titles[i] if i < len(self.volume_titles) else "",
+                }, copy=self.copy_)
+                for i, number in enumerate(self.volume_numbers)
+            ]
+        seen = set()
+        for index, item in enumerate(self.items, 1):
+            key = (item.volume.volume_number.casefold(), item.volume.volume_title.casefold())
+            if key in seen:
+                raise ValueError(f"第 {index} 行的冊號與冊名重複")
+            seen.add(key)
+        return self
 
 
 class VolumeRecord(BaseModel):
@@ -497,6 +534,7 @@ class EditionSummary(BaseModel):
     version: str
     series: str
     edition_scripts: str
+    translated_scripts: str
     work_ids: list[int]
     work_relations: list[EditionWorkRelation]
     effective_metadata: dict[str, object] = Field(default_factory=dict)

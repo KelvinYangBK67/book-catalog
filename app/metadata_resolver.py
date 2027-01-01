@@ -129,6 +129,7 @@ def resolve_metadata(work: Any, edition: Any, volume: Any) -> dict[str, Any]:
     ))
     scripts = resolve_override((
         ("volume", _value(volume, "scripts")),
+        ("edition", _value(edition, "translated_scripts")),
         ("edition", _value(edition, "edition_scripts")),
         ("work", _value(work, "scripts")),
     ))

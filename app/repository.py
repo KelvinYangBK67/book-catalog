@@ -44,7 +44,7 @@ SELECT
     v.responsibility AS volume_responsibility,
     e.id AS edition_id, e.title AS edition_title, e.subtitle AS edition_subtitle,
     e.identifier, e.translator, e.responsibility, e.other_title, e.other_subtitle, e.translated_title,
-    e.translated_subtitle, e.edition_scripts, e.version, e.series, e.publisher,
+    e.translated_subtitle, e.edition_scripts, e.translated_scripts, e.version, e.series, e.publisher,
     e.publisher_id, COALESCE(p.canonical_name, '') AS publisher_canonical,
     e.publication_year, e.publication_year_end,
     (SELECT GROUP_CONCAT(work_id) FROM (
@@ -82,6 +82,7 @@ def _resolved_metadata_from_book_row(row: Row, work: Row | None = None) -> dict:
             "translated_title": row["translated_title"],
             "translated_subtitle": row["translated_subtitle"],
             "edition_scripts": row["edition_scripts"],
+            "translated_scripts": row["translated_scripts"],
             "identifier": row["identifier"],
             "version": row["version"],
             "publication_year": row["publication_year"],
@@ -130,6 +131,7 @@ def _book_record(row: Row, connection: Connection) -> dict:
             "translated_title": row["translated_title"],
             "translated_subtitle": row["translated_subtitle"],
             "edition_scripts": row["edition_scripts"],
+            "translated_scripts": row["translated_scripts"],
             "identifier": row["identifier"], "version": row["version"],
             "publication_year": row["publication_year"],
             "publication_year_end": row["publication_year_end"],
@@ -161,6 +163,7 @@ def _book_record(row: Row, connection: Connection) -> dict:
             "translated_title": row["translated_title"],
             "translated_subtitle": row["translated_subtitle"],
             "edition_scripts": row["edition_scripts"],
+            "translated_scripts": row["translated_scripts"],
             "version": row["version"],
             "series": row["series"],
             "publisher": row["publisher"],
@@ -606,14 +609,14 @@ def _reuse_or_create_edition(
     cursor = connection.execute(
         """INSERT INTO editions
            (title, subtitle, identifier, translator, responsibility, other_title, other_subtitle,
-            translated_title, translated_subtitle, edition_scripts, version, series,
+            translated_title, translated_subtitle, edition_scripts, translated_scripts, version, series,
             publisher, publisher_id, publication_year, publication_year_end, force_separate)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             edition.title, edition.subtitle, edition.identifier,
             edition.translator, edition.responsibility, edition.other_title, edition.other_subtitle,
             edition.translated_title, edition.translated_subtitle,
-            edition.edition_scripts, edition.version, edition.series,
+            edition.edition_scripts, edition.translated_scripts, edition.version, edition.series,
             edition.publisher, publisher_id, year_start, year_end,
             int(edition.force_new_edition),
         ),
@@ -664,6 +667,7 @@ def _volume_from_row(row: Row) -> dict:
             "translated_title": row["translated_title"],
             "translated_subtitle": row["translated_subtitle"],
             "edition_scripts": row["edition_scripts"],
+            "translated_scripts": row["translated_scripts"],
             "identifier": row["edition_identifier"],
             "version": row["edition_version"],
             "publication_year": row["edition_publication_year"],
@@ -836,28 +840,14 @@ def create_books_batch(batch: BookBatchInput, path: Path | None = None) -> list[
         edition_id, existing_edition = _reuse_or_create_edition(
             connection, work_id, batch.edition
         )
-        seen: set[tuple[str, str]] = set()
         created_volume_ids: list[int] = []
-        for index, volume_number in enumerate(batch.volume_numbers):
-            volume_title = (
-                batch.volume_titles[index] if index < len(batch.volume_titles) else ""
-            )
-            volume_key = (volume_number.casefold(), volume_title.casefold())
-            if volume_key in seen:
-                continue
-            seen.add(volume_key)
-            volume_data = batch.volume.model_copy(update={
-                "id": None,
-                "position": None,
-                "volume_number": volume_number,
-                "volume_title": volume_title,
-            })
+        for item in batch.items:
             volume_data = _volume_for_reused_edition(
-                volume_data, batch.edition, existing_edition
+                item.volume, batch.edition, existing_edition
             )
             volume_id = _find_or_create_volume(connection, edition_id, volume_data)
             created_volume_ids.append(volume_id)
-            copy_ids.append(_insert_copy(connection, volume_id, batch.copy_))
+            copy_ids.append(_insert_copy(connection, volume_id, item.copy_))
         if existing_edition is None:
             _set_edition_work_relations(
                 connection, edition_id, _relations_from_input(work_id, batch.edition),
@@ -892,6 +882,7 @@ def list_books(query: str = "", path: Path | None = None) -> list[dict]:
                    OR e.identifier LIKE ? COLLATE NOCASE OR e.series LIKE ? COLLATE NOCASE
                    OR e.other_title LIKE ? COLLATE NOCASE
                    OR e.other_subtitle LIKE ? COLLATE NOCASE OR e.edition_scripts LIKE ? COLLATE NOCASE
+                   OR e.translated_scripts LIKE ? COLLATE NOCASE
                    OR e.translated_title LIKE ? COLLATE NOCASE
                    OR e.translated_subtitle LIKE ? COLLATE NOCASE
                    OR e.translator LIKE ? COLLATE NOCASE OR e.version LIKE ? COLLATE NOCASE
@@ -915,7 +906,7 @@ def list_books(query: str = "", path: Path | None = None) -> list[dict]:
                    OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags t ON t.id = wt.tag_id
                               WHERE wt.work_id = w.id AND t.name LIKE ? COLLATE NOCASE)
             """
-            parameters = (pattern,) * 29
+            parameters = (pattern,) * 30
         sql += " ORDER BY w.title COLLATE NOCASE, e.publication_year IS NULL, e.publication_year, e.id, c.id"
         return [_book_record(row, connection) for row in connection.execute(sql, parameters).fetchall()]
     finally:
@@ -930,7 +921,7 @@ def list_editions(query: str = "", path: Path | None = None) -> list[dict]:
                    e.translated_subtitle, e.identifier, e.publisher,
                    COALESCE(p.canonical_name, '') AS publisher_canonical,
                    e.publication_year, e.publication_year_end,
-                   e.version, e.series, e.edition_scripts,
+                   e.version, e.series, e.edition_scripts, e.translated_scripts,
                    COUNT(DISTINCT v.id) AS volume_count,
                    COUNT(DISTINCT c.id) AS copy_count
             FROM editions e
@@ -946,6 +937,8 @@ def list_editions(query: str = "", path: Path | None = None) -> list[dict]:
                    OR e.subtitle LIKE ? COLLATE NOCASE
                    OR e.translated_title LIKE ? COLLATE NOCASE
                    OR e.translated_subtitle LIKE ? COLLATE NOCASE
+                   OR e.edition_scripts LIKE ? COLLATE NOCASE
+                   OR e.translated_scripts LIKE ? COLLATE NOCASE
                    OR e.identifier LIKE ? COLLATE NOCASE
                    OR v.identifier LIKE ? COLLATE NOCASE
                    OR e.publisher LIKE ? COLLATE NOCASE
@@ -963,13 +956,13 @@ def list_editions(query: str = "", path: Path | None = None) -> list[dict]:
                               OR w.authors LIKE ? COLLATE NOCASE)
                    )
             """
-            parameters = (pattern,) * 15
+            parameters = (pattern,) * 17
         sql += """
             GROUP BY e.id, e.title, e.subtitle, e.translated_title,
                      e.translated_subtitle, e.identifier, e.publisher,
                      p.canonical_name, e.publication_year, e.publication_year_end,
                      e.version,
-                     e.series, e.edition_scripts
+                     e.series, e.edition_scripts, e.translated_scripts
             ORDER BY COALESCE(NULLIF(e.title, ''), NULLIF(e.translated_title, ''), e.id)
                      COLLATE NOCASE, e.id
         """
@@ -1031,6 +1024,7 @@ def list_works(query: str = "", path: Path | None = None) -> list[dict]:
                    OR e.identifier LIKE ? COLLATE NOCASE OR e.series LIKE ? COLLATE NOCASE
                    OR e.other_title LIKE ? COLLATE NOCASE
                    OR e.other_subtitle LIKE ? COLLATE NOCASE OR e.edition_scripts LIKE ? COLLATE NOCASE
+                   OR e.translated_scripts LIKE ? COLLATE NOCASE
                    OR e.translated_title LIKE ? COLLATE NOCASE
                    OR e.translated_subtitle LIKE ? COLLATE NOCASE
                    OR e.translator LIKE ? COLLATE NOCASE OR e.version LIKE ? COLLATE NOCASE
@@ -1055,7 +1049,7 @@ def list_works(query: str = "", path: Path | None = None) -> list[dict]:
                    OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags t ON t.id = wt.tag_id
                               WHERE wt.work_id = w.id AND t.name LIKE ? COLLATE NOCASE)
             """
-            parameters = (pattern,) * 29
+            parameters = (pattern,) * 30
         sql += " GROUP BY w.id, w.title, w.subtitle, w.authors, w.scripts ORDER BY w.title COLLATE NOCASE, w.id"
         records = [dict(row) for row in connection.execute(sql, parameters).fetchall()]
         for record in records:
@@ -1088,7 +1082,7 @@ def list_works(query: str = "", path: Path | None = None) -> list[dict]:
             ]
             script_values: list[str] = []
             edition_rows = connection.execute(
-                """SELECT e.edition_scripts FROM editions e
+                """SELECT e.edition_scripts, e.translated_scripts FROM editions e
                    JOIN edition_works ew ON ew.edition_id = e.id
                    WHERE ew.work_id = ? ORDER BY e.id""",
                 (record["id"],),
@@ -1121,7 +1115,7 @@ def get_work(work_id: int, path: Path | None = None) -> dict | None:
             """SELECT e.id AS edition_id, e.title AS edition_title, e.subtitle AS edition_subtitle,
                       e.identifier, e.translator, e.responsibility,
                       e.other_title, e.other_subtitle,
-                      e.translated_title, e.translated_subtitle, e.edition_scripts,
+                      e.translated_title, e.translated_subtitle, e.edition_scripts, e.translated_scripts,
                       e.version, e.series, e.publisher, e.publisher_id,
                       COALESCE(p.canonical_name, '') AS publisher_canonical,
                       e.publication_year, e.publication_year_end,
@@ -1163,6 +1157,7 @@ def get_work(work_id: int, path: Path | None = None) -> dict | None:
                         "translated_title": row["translated_title"],
                         "translated_subtitle": row["translated_subtitle"],
                         "edition_scripts": row["edition_scripts"],
+                        "translated_scripts": row["translated_scripts"],
                         "version": row["version"], "series": row["series"],
                         "publisher": row["publisher"],
                         "publisher_id": row["publisher_id"],
@@ -1251,13 +1246,14 @@ def update_book(
                 """UPDATE editions SET title = ?, subtitle = ?, identifier = ?, translator = ?,
                    responsibility = ?,
                    other_title = ?, other_subtitle = ?, translated_title = ?, translated_subtitle = ?,
-                   edition_scripts = ?, version = ?, series = ?, publisher = ?, publisher_id = ?,
+                   edition_scripts = ?, translated_scripts = COALESCE(?, translated_scripts), version = ?, series = ?, publisher = ?, publisher_id = ?,
                    publication_year = ?, publication_year_end = ? WHERE id = ?""",
                 (
                     book.edition.title, book.edition.subtitle, book.edition.identifier,
                     book.edition.translator, book.edition.responsibility, book.edition.other_title,
                     book.edition.other_subtitle, book.edition.translated_title,
                     book.edition.translated_subtitle, book.edition.edition_scripts,
+                    book.edition.translated_scripts if "translated_scripts" in book.edition.model_fields_set else None,
                     book.edition.version, book.edition.series, book.edition.publisher,
                     publisher_id, year_start, year_end, edition_id,
                 ),
@@ -1346,13 +1342,15 @@ def update_edition_details(
             """UPDATE editions SET title = ?, subtitle = ?, identifier = ?, translator = ?,
                responsibility = ?,
                other_title = ?, other_subtitle = ?, translated_title = ?, translated_subtitle = ?,
-               edition_scripts = ?, version = ?, series = ?, publisher = ?, publisher_id = ?,
+               edition_scripts = ?, translated_scripts = COALESCE(?, translated_scripts), version = ?, series = ?, publisher = ?, publisher_id = ?,
                publication_year = ?, publication_year_end = ? WHERE id = ?""",
             (
                 edition.title, edition.subtitle, edition.identifier, edition.translator,
                 edition.responsibility,
                 edition.other_title, edition.other_subtitle, edition.translated_title,
-                edition.translated_subtitle, edition.edition_scripts, edition.version,
+                edition.translated_subtitle, edition.edition_scripts,
+                edition.translated_scripts if "translated_scripts" in edition.model_fields_set else None,
+                edition.version,
                 edition.series, edition.publisher, publisher_id, year_start, year_end,
                 edition_id,
             ),
@@ -1373,7 +1371,7 @@ def get_volume(volume_id: int, path: Path | None = None) -> dict | None:
             """SELECT v.*,
                       e.title AS edition_title, e.subtitle AS edition_subtitle,
                       e.translated_title, e.translated_subtitle,
-                      e.edition_scripts, e.identifier AS edition_identifier,
+                      e.edition_scripts, e.translated_scripts, e.identifier AS edition_identifier,
                       e.version AS edition_version,
                       e.publication_year AS edition_publication_year,
                       e.publication_year_end AS edition_publication_year_end,

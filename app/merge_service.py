@@ -156,7 +156,7 @@ def merge_editions(
         fields = (
             "title", "subtitle", "identifier", "translator", "responsibility", "other_title",
             "other_subtitle", "translated_title", "translated_subtitle",
-            "edition_scripts", "version", "series", "publisher", "publisher_id",
+            "edition_scripts", "translated_scripts", "version", "series", "publisher", "publisher_id",
             "publication_year", "publication_year_end",
         )
         updates, conflicts = _field_resolution(target, source, fields)

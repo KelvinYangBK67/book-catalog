@@ -81,6 +81,7 @@ def initialize(path: Path | None = None) -> dict[str, Any]:
                 translated_title TEXT NOT NULL DEFAULT '',
                 translated_subtitle TEXT NOT NULL DEFAULT '',
                 edition_scripts TEXT NOT NULL DEFAULT '',
+                translated_scripts TEXT NOT NULL DEFAULT '',
                 version TEXT NOT NULL DEFAULT '',
                 series TEXT NOT NULL DEFAULT '',
                 publisher TEXT NOT NULL DEFAULT '',

@@ -8,6 +8,7 @@ EDITION_IDENTITY_FIELDS = (
     "title",
     "subtitle",
     "edition_scripts",
+    "translated_scripts",
     "translator",
     "version",
     "series",
